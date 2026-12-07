@@ -1,0 +1,58 @@
+//! One error type for every command. The UI receives `{ kind, message }`, where `message` is
+//! written for the person using the app and `kind` lets the UI react (for example, a cancelled
+//! export is not shown as a failure).
+
+use serde::ser::{Serialize, SerializeStruct, Serializer};
+
+#[derive(Debug, thiserror::Error)]
+pub enum AppError {
+    /// A plain message for the person using the app.
+    #[error("{0}")]
+    User(String),
+
+    #[error(
+        "FFmpeg was not found. Install it with `winget install Gyan.FFmpeg`, then restart Reevz Editz."
+    )]
+    FfmpegMissing,
+
+    /// FFmpeg ran and failed. Holds the last lines it printed.
+    #[error("FFmpeg stopped with an error: {0}")]
+    Ffmpeg(String),
+
+    #[error("Cancelled")]
+    Cancelled,
+
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("Couldn't read FFmpeg's answer: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+impl AppError {
+    pub fn user(message: impl Into<String>) -> Self {
+        Self::User(message.into())
+    }
+
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::User(_) => "user",
+            Self::FfmpegMissing => "ffmpegMissing",
+            Self::Ffmpeg(_) => "ffmpeg",
+            Self::Cancelled => "cancelled",
+            Self::Io(_) => "io",
+            Self::Json(_) => "json",
+        }
+    }
+}
+
+impl Serialize for AppError {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut s = serializer.serialize_struct("AppError", 2)?;
+        s.serialize_field("kind", self.kind())?;
+        s.serialize_field("message", &self.to_string())?;
+        s.end()
+    }
+}
+
+pub type AppResult<T> = Result<T, AppError>;

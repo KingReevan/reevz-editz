@@ -1,0 +1,32 @@
+[package]
+name = "reevz-editz"
+version = "0.1.0"
+description = "Reevz Editz: a fast personal video editor for YouTube"
+edition = "2021"
+default-run = "reevz-editz"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# The app shell: a native window with the system webview, and the bridge between the UI and Rust.
+# `protocol-asset` lets the UI preview local video, image and song files.
+tauri = { version = "2", features = ["protocol-asset"] }
+# Native open and save dialogs.
+tauri-plugin-dialog = "2"
+# "Show in folder" and "Open" for finished videos.
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+# Runs FFmpeg without blocking the UI, streams its progress and stops it on cancel.
+tokio = { version = "1", features = ["process", "io-util", "sync", "macros", "rt"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["time"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

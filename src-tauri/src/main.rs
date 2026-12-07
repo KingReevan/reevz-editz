@@ -1,0 +1,35 @@
+// Hides the extra console window on Windows in release builds.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+//! Reevz Editz, the Rust side.
+//!
+//! - `engine`   shared media tools every feature uses: find FFmpeg, read files, draw waveforms,
+//!              run FFmpeg with progress and cancel.
+//! - `jobs`     long tasks (exports now, YouTube uploads later): progress events and cancel.
+//! - `features` one folder per editor feature. Each one owns its commands.
+//!
+//! To add a feature: create `features/<name>/`, add it to `features/mod.rs`, and list its
+//! commands in `generate_handler!` below.
+
+mod engine;
+mod error;
+mod features;
+mod jobs;
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .manage(jobs::Jobs::default())
+        .invoke_handler(tauri::generate_handler![
+            // Shared engine
+            engine::commands::engine_status,
+            engine::commands::probe_media,
+            engine::commands::audio_waveform,
+            jobs::cancel_job,
+            // Features
+            features::song_over_video::song_over_video_export,
+        ])
+        .run(tauri::generate_context!())
+        .expect("Reevz Editz failed to start");
+}

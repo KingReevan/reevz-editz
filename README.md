@@ -1,0 +1,103 @@
+# Reevz Editz
+
+A fast personal video editor for making YouTube videos and Shorts.
+
+**Song over video** (the first tool): add part of a song to a video, or turn one image into a
+music video. Pick the part of the song on its waveform, preview it with the video, set the
+volumes, and export an MP4.
+
+- A video's picture is copied as it is, so it keeps full quality and a 3-minute video exports
+  in about a second.
+- An image becomes a video at its own size (scaled down to fit 4K if larger). A 3-minute 4K
+  video takes about 2.5 seconds.
+- Sideways phone videos and photos come out upright.
+
+## Run it
+
+You need [Node.js](https://nodejs.org), [Rust](https://rustup.rs) and FFmpeg
+(`winget install Gyan.FFmpeg`).
+
+```sh
+npm install
+npm run dev          # opens the app; changes to the UI or Rust reload it
+npm run build        # makes the Windows installer
+```
+
+The installer is written to
+`%LOCALAPPDATA%\reevz-editz-target\release\bundle\nsis\`. Rust's build output goes to
+`%LOCALAPPDATA%\reevz-editz-target` rather than into OneDrive (see `scripts/env.mjs`).
+
+```sh
+npm test             # Rust unit tests
+npm run test:media   # also runs real FFmpeg exports on generated clips
+npm run check        # type-checks the UI
+```
+
+## How it's built
+
+| Part | Choice | Why |
+|---|---|---|
+| App shell | [Tauri 2](https://tauri.app) | A Rust app with a web UI. Small (a few MB) and starts fast, using Windows' own WebView2. |
+| Core | Rust + Tokio | Runs FFmpeg, streams progress, cancels, and reads waveforms without blocking the UI. |
+| Media engine | FFmpeg | The industry standard. Copies video without re-encoding whenever it can. |
+| UI | Svelte 5 + TypeScript + Vite | Compiles to plain, fast JavaScript with very little code per screen. |
+
+### Folders
+
+```
+src/                          the UI
+  App.svelte                  the window: sidebar of tools, and the open tool
+  app.css                     colours, buttons and sliders (dark and light themes)
+  lib/core/                   talking to Rust: media.ts, jobs.ts, files.ts, errors.ts
+  lib/ui/                     shared pieces: Card, Toggle, Slider, FileTile, Icon…
+  features/
+    registry.ts               the list of tools; add or remove one here
+    song-over-video/          everything for this tool
+      index.ts                its name and icon in the sidebar
+      state.svelte.ts         what it knows and its rules
+      api.ts                  its Rust command
+      SongOverVideo.svelte    its screen, built from Preview, Waveform, SongPart, …
+
+src-tauri/src/                the Rust side
+  main.rs                     starts the app and lists every command
+  error.rs                    one error type, with messages written for you
+  jobs.rs                     long tasks: progress events and cancel
+  engine/                     shared media tools
+    ffmpeg.rs                 finds and runs FFmpeg
+    probe.rs                  reads a file's size, length, rotation…
+    waveform.rs               the song's waveform
+    scratch.rs                temporary folders for in-between files
+  features/
+    song_over_video/
+      mod.rs                  the export command
+      plan.rs                 the FFmpeg steps for an export, with tests
+      media_tests.rs          end-to-end tests with real FFmpeg
+```
+
+### Adding a tool
+
+1. **UI:** make `src/features/<tool>/` with an `index.ts` that exports a `Feature`
+   (see `song-over-video/index.ts`), and add it to `src/features/registry.ts`.
+2. **Rust:** make `src-tauri/src/features/<tool>/mod.rs` with its `#[tauri::command]`s, add it
+   to `features/mod.rs`, and list the commands in `generate_handler!` in `main.rs`.
+3. Long tasks take a `job_id` and a `Channel<JobEvent>` and use `jobs.start(...)`, so the UI
+   gets progress and cancel for free (`startJob` in `src/lib/core/jobs.ts`).
+
+Removing a tool is the reverse: delete its folders and its lines in those lists.
+
+### YouTube uploads (planned)
+
+Uploading fits the same pattern as an export: a `publish/youtube` module in Rust with an
+`upload` job command that streams progress over a `Channel`, using YouTube's resumable upload
+API. Signing in would use Google's OAuth flow through the browser, with the refresh token kept
+in Windows Credential Manager. A workflow such as "export, then upload as a Short" chains the
+two jobs.
+
+## Development notes
+
+- In development builds, `window.__reevz.songOverVideo` exposes the tool's state, and setting
+  `window.__reevzSavePath` answers the next save dialog. This lets automated checks drive the
+  app through WebView2's DevTools port: start it with
+  `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9223`.
+- Sound is exported as AAC at 192 kbps with Windows' own encoder when it works (several times
+  faster than FFmpeg's), falling back to FFmpeg's. YouTube re-encodes sound to about 128 kbps.

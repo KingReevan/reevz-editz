@@ -1,0 +1,12 @@
+node_modules/
+dist/
+*.log
+
+# Rust build output (normally kept outside OneDrive, see scripts/env.mjs)
+src-tauri/target/
+src-tauri/gen/schemas/
+
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json

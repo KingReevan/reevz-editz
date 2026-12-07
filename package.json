@@ -1,0 +1,32 @@
+{
+  "name": "reevz-editz",
+  "productName": "Reevz Editz",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "node scripts/tauri.mjs dev",
+    "build": "node scripts/tauri.mjs build",
+    "tauri": "node scripts/tauri.mjs",
+    "test": "node scripts/cargo.mjs test",
+    "test:media": "node scripts/cargo.mjs test -- --include-ignored --nocapture --test-threads=1",
+    "check": "svelte-check --tsconfig ./tsconfig.json",
+    "ui:dev": "vite",
+    "ui:build": "vite build"
+  },
+  "dependencies": {
+    "@fontsource-variable/outfit": "^5.3.1",
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-dialog": "^2.9.0",
+    "@tauri-apps/plugin-opener": "^2.7.3"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "@tauri-apps/cli": "^2.13.0",
+    "@tsconfig/svelte": "^5.0.9",
+    "svelte": "^5.60.2",
+    "svelte-check": "^4.7.9",
+    "typescript": "^6.0.3",
+    "vite": "^8.4.1"
+  }
+}
