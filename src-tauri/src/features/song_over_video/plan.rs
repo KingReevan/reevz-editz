@@ -106,7 +106,8 @@ fn video_plan(req: &ExportRequest, visual: &MediaInfo, song: &MediaInfo, start: 
 
     let mut graph = Vec::new();
     if !copy {
-        graph.push("[0:v:0]scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,format=yuv420p[vout]".to_owned());
+        // Square pixels at the size it's shown (see `probe::shown_width`), with even sides for H.264.
+        graph.push("[0:v:0]scale=trunc(iw*sar/2)*2:trunc(ih/2)*2,setsar=1,format=yuv420p[vout]".to_owned());
     }
     let song_chain = song_chain(part, volume(req.song_volume));
     if mix_original {

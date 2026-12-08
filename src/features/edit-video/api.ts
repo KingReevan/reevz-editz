@@ -4,8 +4,17 @@ import { startJob, type JobEvent, type RunningJob } from '$lib/core/jobs';
 export interface ExportRequest {
   sourcePath: string;
   outputPath: string;
-  /** The parts of the video to keep, in timeline order, in seconds of the original. */
-  clips: { start: number; end: number }[];
+  /** Each track's clips, in seconds: where they come from in the video and where they sit on the timeline. */
+  video: Piece[];
+  audio: Piece[];
+}
+
+export interface Piece {
+  /** Seconds into the edited video where it starts. */
+  at: number;
+  /** Seconds of the original video it shows. */
+  start: number;
+  end: number;
 }
 
 export interface ExportResult {

@@ -1,50 +1,149 @@
 <script lang="ts">
-  // Plays the edit: the video with the cut-out parts skipped.
+  // Plays the edit: the clips in their order, black over gaps in the picture, silence over gaps
+  // in the sound.
   //
   // Two video elements take turns. While one plays a stretch of the video, the other waits,
   // already on the first frame of the next stretch, so a cut plays without a pause to seek. Clips
-  // with nothing cut between them play as one stretch, so a split alone never jumps.
+  // that follow on in the video play as one stretch, so a split alone never jumps.
+  //
+  // Sound in step with the picture (the usual case) plays from the video element itself, so it
+  // can't drift. Sound that isn't (unlinked and moved, or under a gap in the picture) plays from
+  // two audio elements that take turns the same way, kept in step with the picture's clock.
   import { untrack } from 'svelte';
   import { clamp, timecode } from '$lib/core/format';
   import { mediaUrl } from '$lib/core/media';
   import Icon from '$lib/ui/Icon.svelte';
-  import { runIndexAt, runs as toRuns } from './timeline';
+  import { inStep, looseSound, runIndexAt, runs as toRuns, type Run } from './timeline';
   import type { EditVideoState } from './state.svelte';
 
   let { s, onpick }: { s: EditVideoState; onpick: () => void } = $props();
 
-  let videos = $state<HTMLVideoElement[]>([]);
-  /** Which of the two is on screen. */
-  let front = $state(0);
+  /** A list of runs played by two media elements taking turns. */
+  class Lane {
+    els = $state<HTMLMediaElement[]>([]);
+    /** Which element is in front (on screen, for the picture). */
+    front = $state(0);
+    /** The run playing now, and the one the other element waits at; -1 for none. */
+    cur = -1;
+    parked = -1;
+
+    readonly #list: () => Run[];
+
+    constructor(list: () => Run[]) {
+      this.#list = list;
+    }
+
+    get runs() {
+      return this.#list();
+    }
+    get el() {
+      return this.els[this.front];
+    }
+
+    /** Timeline seconds, from where the playing element is. */
+    time(fps: number) {
+      const r = this.runs[this.cur];
+      return (r.at + this.el.currentTime * fps - r.start) / fps;
+    }
+
+    /** True once the playing run has reached its end (a quarter of a frame early, so no frame after it shows). */
+    ended(fps: number) {
+      const r = this.runs[this.cur];
+      return this.el.currentTime >= (r.end - 0.25) / fps || this.el.ended;
+    }
+
+    /** Plays run `i` from timeline frame `f` on the front element; the other waits at the next run. */
+    start(i: number, f: number, fps: number): Promise<void> {
+      const r = this.runs[i];
+      const el = this.el;
+      const frame = r.start + (f - r.at);
+      // Seek only when the frame on screen is not that frame already: a seek costs a moment.
+      if (Math.floor(el.currentTime * fps + 0.001) !== frame || el.seeking) el.currentTime = frame / fps + 0.001;
+      this.cur = i;
+      this.park(i + 1, fps);
+      return el.play();
+    }
+
+    /** Puts the hidden element on the first frame of run `i`, ready to take over. */
+    park(i: number, fps: number) {
+      const back = this.els[1 - this.front];
+      this.parked = -1;
+      if (!back || i < 0 || i >= this.runs.length) return;
+      back.currentTime = this.runs[i].start / fps + 0.001;
+      this.parked = i;
+    }
+
+    /** The hidden element takes over with run `i`; the other one goes to wait at the run after. */
+    handOver(i: number, fps: number, onfail: () => void) {
+      const leaving = this.el;
+      const arriving = this.els[1 - this.front];
+      if (this.parked !== i) arriving.currentTime = this.runs[i].start / fps + 0.001;
+      leaving.pause();
+      this.front = 1 - this.front;
+      this.cur = i;
+      arriving.play().catch(onfail);
+      this.park(i + 1, fps);
+    }
+
+    /** The playing run is over: hand over to the next if it follows straight on, otherwise go quiet. */
+    finish(fps: number, onfail: () => void) {
+      const r = this.runs[this.cur];
+      const next = this.cur + 1;
+      if (next < this.runs.length && this.runs[next].at === r.at + (r.end - r.start)) return this.handOver(next, fps, onfail);
+      this.el.pause();
+      this.cur = -1;
+    }
+
+    /** Starts the waiting run once the clock reaches it. */
+    wake(t: number, fps: number, onfail: () => void) {
+      if (this.cur < 0 && this.parked >= 0 && t * fps >= this.runs[this.parked].at - 0.25) this.handOver(this.parked, fps, onfail);
+    }
+
+    stop() {
+      this.cur = -1;
+      for (const el of this.els) el?.pause();
+    }
+  }
+
+  const pictureRuns = $derived(toRuns(s.clips, 'video'));
+  const soundRuns = $derived(looseSound(s.clips));
+  const steps = $derived(inStep(s.clips));
+  const picture = new Lane(() => pictureRuns);
+  const sound = new Lane(() => soundRuns);
+
+  /** False over a gap in the picture: the screen is black. */
+  let showing = $state(true);
   let broken = $state(false);
   let raf = 0;
-  /** The stretch playing now, and the one the hidden video waits at (-1 for none). */
-  let current = -1;
-  let parked = -1;
+  /** The clock while neither lane plays (over a gap in both): timeline seconds at a moment. */
+  let clockAt = 0;
+  let clockNow = 0;
   /** A seek asked for while the video was still busy with the last one. */
   let pendingSeek: number | null = null;
 
   const url = $derived(s.source ? mediaUrl(s.source.path) : '');
-  const runs = $derived(toRuns(s.clips));
   const canPlay = $derived(!!s.source && !broken && s.clips.length > 0);
 
-  // A new video: stop and start over on the first video element.
+  // A new video: stop and start over on the first elements.
   $effect(() => {
     url;
     untrack(() => {
       halt();
-      front = 0;
+      picture.front = sound.front = 0;
+      picture.parked = sound.parked = -1;
       broken = false;
-      current = parked = -1;
     });
   });
 
-  // Stopped: show the frame under the playhead (or the edge being trimmed). Reading the
-  // playhead here also re-runs this every frame while playing, which returns at once.
+  // Stopped: show the frame under the playhead (or the edge being trimmed), or black over a gap.
+  // Reading the playhead here also re-runs this every frame while playing, which returns at once.
   $effect(() => {
     const frame = s.shownFrame;
-    if (s.playing || frame === null) return;
-    untrack(() => show(frame));
+    if (s.playing) return;
+    untrack(() => {
+      showing = frame !== null;
+      if (frame !== null) show(frame);
+    });
   });
 
   // The edit changed while playing: carry on from the playhead with the new clips.
@@ -57,7 +156,7 @@
 
   /** Shows source frame `frame` on the front video. */
   function show(frame: number) {
-    const v = videos[front];
+    const v = picture.el;
     if (!v) return;
     // The middle of the frame, so rounding can't land on its neighbour.
     const t = (frame + 0.5) / s.fps;
@@ -67,7 +166,7 @@
 
   function onseeked(e: Event) {
     const v = e.currentTarget as HTMLVideoElement;
-    if (v !== videos[front] || pendingSeek === null) return;
+    if (v !== picture.el || pendingSeek === null || s.playing) return;
     const t = pendingSeek;
     pendingSeek = null;
     v.currentTime = t;
@@ -78,19 +177,25 @@
     const fps = s.fps;
     let f = s.playheadFrame;
     if (f >= s.frames - 1) f = 0;
-    const i = runIndexAt(runs, f);
-    const run = runs[i];
-    const v = videos[front];
-    if (!v || !run) return;
     s.playhead = f / fps;
-    // Seek only when the frame on screen is not frame f already: a seek costs a moment before play starts.
-    const at = (run.start + (f - run.at)) / fps;
-    if (Math.floor(v.currentTime * fps + 0.001) !== run.start + (f - run.at) || v.seeking) v.currentTime = at + 0.001;
-    current = i;
     s.playing = true;
-    park(i + 1);
+    clockAt = f / fps;
+    clockNow = performance.now();
+    pendingSeek = null;
+    const starting: Promise<void>[] = [];
+    for (const lane of [picture, sound]) {
+      const i = runIndexAt(lane.runs, f);
+      if (i >= 0 && lane.el) {
+        starting.push(lane.start(i, f, fps));
+      } else {
+        lane.cur = -1;
+        lane.park(lane.runs.findIndex((r) => r.at > f), fps);
+      }
+    }
+    showing = picture.cur >= 0;
+    mute(f / fps);
     try {
-      await v.play();
+      await Promise.all(starting);
     } catch {
       if (s.playing) halt();
       return;
@@ -136,7 +241,9 @@
   function halt() {
     s.playing = false;
     cancelAnimationFrame(raf);
-    for (const v of videos) v?.pause();
+    picture.stop();
+    sound.stop();
+    for (const el of sound.els) if (el) el.playbackRate = 1;
   }
 
   function restart() {
@@ -144,51 +251,72 @@
     play();
   }
 
-  /** Puts the hidden video on the first frame of stretch `i`, ready to take over. */
-  function park(i: number) {
-    const back = videos[1 - front];
-    parked = -1;
-    if (!back || i >= runs.length) return;
-    back.currentTime = runs[i].start / s.fps + 0.001;
-    parked = i;
+  /** The video on screen has the sound only where its sound is in step with the edit's. */
+  function mute(t: number) {
+    const f = t * s.fps;
+    const own = picture.cur >= 0 && steps.some(([a, b]) => f >= a && f < b);
+    picture.els.forEach((el, i) => {
+      const muted = !(own && i === picture.front);
+      if (el && el.muted !== muted) el.muted = muted;
+    });
   }
 
   function loop() {
     cancelAnimationFrame(raf);
-    const tick = () => {
+    const fail = () => halt();
+    const tick = (now: number) => {
       if (!s.playing) return;
-      const v = videos[front];
-      const run = runs[current];
-      if (!v || !run) return halt();
       const fps = s.fps;
-      // A quarter of a frame early, so no frame after the cut is shown.
-      if (v.currentTime >= (run.end - 0.25) / fps || v.ended) {
-        if (current + 1 >= runs.length) {
-          halt();
-          s.playhead = s.duration;
-          return;
-        }
-        handOver();
-      } else {
-        s.playhead = (run.at + v.currentTime * fps - run.start) / fps;
+      // The clock: the picture while it plays, else the sound, else the time passed.
+      let t =
+        picture.cur >= 0 ? picture.time(fps) : sound.cur >= 0 ? sound.time(fps) : clockAt + (now - clockNow) / 1000;
+      // Never backwards, as when the clock passes from the picture to sound that started a moment late.
+      t = Math.max(t, clockAt);
+
+      if (picture.cur >= 0 && picture.ended(fps)) {
+        const r = picture.runs[picture.cur];
+        t = Math.max(t, (r.at + r.end - r.start) / fps);
+        picture.finish(fps, fail);
       }
+      picture.wake(t, fps, fail);
+
+      if (sound.cur >= 0 && sound.ended(fps)) sound.finish(fps, fail);
+      sound.wake(t, fps, fail);
+      if (sound.cur >= 0 && picture.cur >= 0) keepInStep(t, fps);
+
+      showing = picture.cur >= 0;
+      mute(t);
+      clockAt = t;
+      clockNow = now;
+
+      // Nothing playing and nothing waiting: the end.
+      if (picture.cur < 0 && sound.cur < 0 && picture.parked < 0 && sound.parked < 0) {
+        halt();
+        s.playhead = s.duration;
+        return;
+      }
+      s.playhead = Math.min(t, s.duration);
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
   }
 
-  /** The hidden video takes over with the next stretch; the other one goes to wait at the one after. */
-  function handOver() {
-    const next = current + 1;
-    const leaving = videos[front];
-    const arriving = videos[1 - front];
-    if (parked !== next) arriving.currentTime = runs[next].start / s.fps + 0.001;
-    leaving.pause();
-    front = 1 - front;
-    current = next;
-    s.playhead = runs[next].at / s.fps;
-    arriving.play().catch(() => halt());
-    park(next + 1);
+  /**
+   * Sound playing on its own follows the picture's clock. It starts a moment late (an audio
+   * element takes a little while to get going), so it plays a little faster or slower until it
+   * has caught up, or jumps if it's far off.
+   */
+  function keepInStep(t: number, fps: number) {
+    const el = sound.el;
+    const r = sound.runs[sound.cur];
+    const drift = el.currentTime - (r.start + (t * fps - r.at)) / fps;
+    if (Math.abs(drift) > 0.25) {
+      el.currentTime = el.currentTime - drift;
+      return;
+    }
+    const off = Math.abs(drift);
+    const rate = off < 0.01 ? 1 : off > 0.06 ? 1 - Math.sign(drift) * 0.1 : off > 0.025 ? 1 - Math.sign(drift) * 0.04 : el.playbackRate;
+    if (el.playbackRate !== rate) el.playbackRate = rate;
   }
 
   const facts = $derived.by(() => {
@@ -206,8 +334,8 @@
       {#each [0, 1] as i (i)}
         <!-- svelte-ignore a11y_media_has_caption -->
         <video
-          bind:this={videos[i]}
-          class:front={i === front}
+          bind:this={picture.els[i]}
+          class:front={i === picture.front && showing}
           src={url}
           playsinline
           preload="auto"
@@ -216,6 +344,11 @@
           onclick={toggle}
         ></video>
       {/each}
+      {#if s.source?.hasAudio}
+        {#each [0, 1] as i (i)}
+          <audio bind:this={sound.els[i]} src={url} preload="auto"></audio>
+        {/each}
+      {/if}
       {#if broken}
         <div class="overlay">
           <Icon name="info" size={22} />

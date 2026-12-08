@@ -3,7 +3,7 @@
 
 use std::{path::PathBuf, process::Stdio, time::Instant};
 
-use super::plan::{self, ExportRequest, Part};
+use super::plan::{self, ExportRequest, Piece};
 use crate::{
     engine::{
         ffmpeg,
@@ -43,8 +43,8 @@ async fn counting_video(name: &str, secs: u32, audio: bool) -> PathBuf {
     path
 }
 
-/// The frame number each frame of `path` shows (mod 32), read from its middle pixel.
-async fn frame_numbers(path: &PathBuf) -> Vec<u32> {
+/// The brightness of each frame of `path`, read from its middle pixel.
+async fn brightness(path: &PathBuf) -> Vec<u8> {
     let tools = ffmpeg::tools().unwrap();
     let out = ffmpeg::command(&tools.ffmpeg)
         .args(["-v", "error", "-i", s(path), "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
@@ -54,25 +54,45 @@ async fn frame_numbers(path: &PathBuf) -> Vec<u32> {
         .await
         .unwrap();
     // Each frame is a 64×64 brightness plane followed by two 32×32 colour planes.
-    out.stdout
-        .chunks_exact(64 * 64 * 3 / 2)
-        .map(|frame| (f64::from(frame[32 * 64 + 32]) / 8.0).round() as u32 % 32)
+    out.stdout.chunks_exact(64 * 64 * 3 / 2).map(|frame| frame[32 * 64 + 32]).collect()
+}
+
+/// The frame number each frame of `path` shows (mod 32).
+async fn frame_numbers(path: &PathBuf) -> Vec<u32> {
+    brightness(path).await.iter().map(|&b| (f64::from(b) / 8.0).round() as u32 % 32).collect()
+}
+
+/// Clips one after another from the start of the edit, from (start, end) pairs.
+fn back_to_back(clips: &[(f64, f64)]) -> Vec<Piece> {
+    let mut at = 0.0;
+    clips
+        .iter()
+        .map(|&(start, end)| {
+            let p = Piece { at, start, end };
+            at += end - start;
+            p
+        })
         .collect()
 }
 
+/// The same clips on the picture and sound tracks, as the timeline starts out.
 fn request(source: &PathBuf, out: &PathBuf, clips: &[(f64, f64)]) -> ExportRequest {
-    ExportRequest {
-        source_path: s(source).into(),
-        output_path: s(out).into(),
-        clips: clips.iter().map(|&(start, end)| Part { start, end }).collect(),
-    }
+    tracks(source, out, back_to_back(clips), back_to_back(clips))
+}
+
+fn tracks(source: &PathBuf, out: &PathBuf, video: Vec<Piece>, audio: Vec<Piece>) -> ExportRequest {
+    ExportRequest { source_path: s(source).into(), output_path: s(out).into(), video, audio }
 }
 
 async fn export(req: &ExportRequest) -> (plan::Plan, probe::MediaInfo, f64) {
     let source = probe::probe(req.source_path.as_ref()).await.unwrap();
     let out = PathBuf::from(&req.output_path);
-    let target = plan::Target { write_to: &out, aac_encoder: ffmpeg::aac_encoder().await };
+    let graph_path = out.with_extension("graph.txt");
+    let target = plan::Target { write_to: &out, aac_encoder: ffmpeg::aac_encoder().await, graph_path: &graph_path };
     let plan = plan::build(req, &source, &target).unwrap();
+    if let Some(graph) = &plan.graph_file {
+        std::fs::write(&graph_path, graph).unwrap();
+    }
     let started = Instant::now();
     let mut last = 0.0;
     run_steps(&plan.steps, &CancelToken::default(), |_, p| {
@@ -95,7 +115,7 @@ async fn keeps_exactly_the_frames_on_the_timeline() {
     let req = request(&source, &out, &[(1.5, 2.5), (3.5, 4.0), (9.0, 10.0)]);
     let (plan, info, secs) = export(&req).await;
     println!("cut export: {secs:.2}s");
-    assert_eq!(plan.parts.len(), 3);
+    assert_eq!(plan.video.len(), 3);
 
     let expected: Vec<u32> = (45..75).chain(105..120).chain(270..300).map(|n| n % 32).collect();
     assert_eq!(frame_numbers(&out).await, expected);
@@ -111,7 +131,7 @@ async fn first_frame_and_touching_clips_are_kept_whole() {
     // Starts on the very first frame; the second clip touches the first, so nothing is lost.
     let req = request(&source, &out, &[(0.0, 0.5), (0.5, 1.0), (2.0, 2.1)]);
     let (plan, _, _) = export(&req).await;
-    assert_eq!(plan.parts.len(), 2);
+    assert_eq!(plan.video.len(), 2);
     let expected: Vec<u32> = (0..30).chain(60..63).map(|n| n % 32).collect();
     assert_eq!(frame_numbers(&out).await, expected);
 }
@@ -145,6 +165,100 @@ async fn a_phone_video_comes_out_upright() {
     assert_eq!((plan.width, plan.height), (180, 320));
     assert_eq!((info.width, info.height, info.rotation), (180, 320, 0));
     assert!((info.duration - 2.0).abs() < 0.04, "duration {}", info.duration);
+}
+
+#[tokio::test]
+#[ignore = "needs FFmpeg"]
+async fn reordered_and_repeated_clips_keep_their_frames() {
+    let source = counting_video("count_order.mp4", 8, true).await;
+    let out = scratch("count_order_cut.mp4");
+    // The end of the video, then its start, then the end again.
+    let req = request(&source, &out, &[(5.0, 5.5), (1.0, 1.5), (5.0, 5.2)]);
+    let (plan, info, _) = export(&req).await;
+    // Per track: one reading for the first clip; the second jumps back and reads on into the third.
+    assert_eq!(plan.inputs, 4);
+    let expected: Vec<u32> = (150..165).chain(30..45).chain(150..156).map(|n| n % 32).collect();
+    assert_eq!(frame_numbers(&out).await, expected);
+    assert!((info.duration - 1.2).abs() < 0.04, "duration {}", info.duration);
+}
+
+#[tokio::test]
+#[ignore = "needs FFmpeg"]
+async fn readings_can_take_turns() {
+    let source = counting_video("count_turns.mp4", 8, true).await;
+    let out = scratch("count_turns_cut.mp4");
+    // Early, late, then early again further on: the first reading waits while the second plays.
+    let req = request(&source, &out, &[(1.0, 1.5), (6.0, 6.5), (2.0, 2.3)]);
+    let (plan, _, _) = export(&req).await;
+    assert_eq!(plan.inputs, 4);
+    let expected: Vec<u32> = (30..45).chain(180..195).chain(60..69).map(|n| n % 32).collect();
+    assert_eq!(frame_numbers(&out).await, expected);
+}
+
+#[tokio::test]
+#[ignore = "needs FFmpeg"]
+async fn gaps_are_black() {
+    let source = counting_video("count_gap.mp4", 4, false).await;
+    let out = scratch("count_gap_cut.mp4");
+    // Half a second of nothing, then frames 60–74, then nothing until 1.5 s.
+    let video = vec![Piece { at: 0.5, start: 2.0, end: 2.5 }];
+    let req = tracks(&source, &out, video, vec![]);
+    let (_, info, _) = export(&req).await;
+    let frames = brightness(&out).await;
+    assert_eq!(frames.len(), 30);
+    assert!(frames[..15].iter().all(|&b| b <= 20), "black: {:?}", &frames[..15]);
+    let numbers: Vec<u32> = frames[15..].iter().map(|&b| (f64::from(b) / 8.0).round() as u32 % 32).collect();
+    assert_eq!(numbers, (60..75).map(|n| n % 32).collect::<Vec<_>>());
+    assert!(!info.has_audio);
+}
+
+#[tokio::test]
+#[ignore = "needs FFmpeg"]
+async fn sound_moved_out_of_step_plays_when_placed() {
+    // Silence with a beep from 2.0 s to 2.2 s.
+    let source = scratch("beep.mp4");
+    ffmpeg(&[
+        "-y", "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=30:duration=4",
+        "-f", "lavfi", "-i", "aevalsrc='if(between(t,2,2.2),0.8*sin(2*PI*440*t),0)':s=48000:d=4",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", s(&source),
+    ])
+    .await;
+    let out = scratch("beep_moved.mp4");
+    // The picture as it was; the sound from 1 s on, so the beep comes at 1 s.
+    let video = back_to_back(&[(0.0, 3.0)]);
+    let audio = vec![Piece { at: 0.0, start: 1.0, end: 4.0 }];
+    let (_, info, _) = export(&tracks(&source, &out, video, audio)).await;
+    assert!((info.duration - 3.0).abs() < 0.05, "duration {}", info.duration);
+
+    let tools = ffmpeg::tools().unwrap();
+    let log = ffmpeg::command(&tools.ffmpeg)
+        .args(["-i", s(&out), "-af", "silencedetect=n=-30dB:d=0.1", "-f", "null", "-"])
+        .stdout(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    let text = String::from_utf8_lossy(&log.stderr);
+    let beep_at: f64 = text
+        .split("silence_end: ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no beep found in {text}"));
+    assert!((beep_at - 1.0).abs() < 0.03, "beep at {beep_at}");
+}
+
+#[tokio::test]
+#[ignore = "needs FFmpeg"]
+async fn a_long_jump_cut_edit_keeps_every_frame() {
+    let source = counting_video("count_jumps.mp4", 20, true).await;
+    let out = scratch("count_jumps_cut.mp4");
+    // 150 cuts: two frames kept, two dropped, over and over.
+    let clips: Vec<(f64, f64)> = (0..150).map(|i| (f64::from(i * 4) / 30.0, f64::from(i * 4 + 2) / 30.0)).collect();
+    let (plan, _, secs) = export(&request(&source, &out, &clips)).await;
+    println!("150-cut export: {secs:.2}s");
+    assert!(plan.graph_file.is_some());
+    let expected: Vec<u32> = (0..150).flat_map(|i| [i * 4, i * 4 + 1]).map(|n| n % 32).collect();
+    assert_eq!(frame_numbers(&out).await, expected);
 }
 
 #[tokio::test]

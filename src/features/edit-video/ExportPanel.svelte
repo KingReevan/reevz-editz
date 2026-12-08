@@ -45,7 +45,7 @@
     message = null;
     stage = 'Starting';
     progress = 0;
-    const running = startExport({ sourcePath: source.path, outputPath, clips: s.keptParts }, (e) => {
+    const running = startExport({ sourcePath: source.path, outputPath, ...s.exportTracks }, (e) => {
       if (e.type === 'stage') stage = e.label;
       else progress = e.value;
     });

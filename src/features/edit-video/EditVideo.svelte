@@ -56,12 +56,18 @@
         if (key === '=' || key === '+') return () => s.zoomBy(1.6);
         if (key === '-') return () => s.zoomBy(1 / 1.6);
         if (key === 'a') return () => s.selectAll();
+        if (e.altKey && key === 'l') return () => s.toggleLink();
+        // Ctrl+Shift+, and Ctrl+Shift+. (as in Resolve): swap the selected clips with their neighbour.
+        if (key === '<' || (e.shiftKey && key === ',')) return () => s.swap(-1);
+        if (key === '>' || (e.shiftKey && key === '.')) return () => s.swap(1);
         return null;
       }
       if (e.altKey) {
         if (key === 'x') return () => s.clearMarks();
         if (key === 'i') return () => s.clearMarks('in');
         if (key === 'o') return () => s.clearMarks('out');
+        if (key === 'ArrowLeft') return () => s.swap(-1);
+        if (key === 'ArrowRight') return () => s.swap(1);
         return null;
       }
       switch (key) {
@@ -88,11 +94,19 @@
           return () => s.setMarkIn();
         case 'o':
           return () => s.setMarkOut();
-        case 'Delete':
+        // As in Resolve: Backspace leaves a gap, Delete closes it up (so does Shift+Backspace).
         case 'Backspace':
-          return () => s.deleteSelected();
+          return () => s.deleteSelected(e.shiftKey);
+        case 'Delete':
+          return () => s.deleteSelected(true);
+        case ',':
+          return () => s.nudge(-1);
+        case '.':
+          return () => s.nudge(1);
         case 'a':
           return () => (s.tool = 'select');
+        case 't':
+          return () => (s.tool = 'trim');
         case 'b':
           return () => (s.tool = 'blade');
         case 'n':

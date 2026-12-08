@@ -142,6 +142,19 @@ fn rate(v: &Value) -> Option<f64> {
     (n > 0.0 && d > 0.0).then(|| n / d)
 }
 
+/// The width a picture is shown at: wider than it is stored when its pixels aren't square (as
+/// in some camcorder video), the way FFmpeg's `iw*sar` rounds down.
+fn shown_width(stored: u32, sample_aspect_ratio: &Value) -> u32 {
+    let ratio = sample_aspect_ratio.as_str().and_then(|r| r.split_once(':')).and_then(|(n, d)| {
+        let (n, d): (u64, u64) = (n.parse().ok()?, d.parse().ok()?);
+        (n > 0 && d > 0 && n != d).then_some((n, d))
+    });
+    match ratio {
+        Some((n, d)) => (u64::from(stored) * n / d) as u32,
+        None => stored,
+    }
+}
+
 fn rotation(stream: &Value) -> u32 {
     let from_side_data = stream["side_data_list"]
         .as_array()
@@ -192,7 +205,7 @@ pub fn parse(path: &Path, json: &Value, size_bytes: u64) -> AppResult<MediaInfo>
     };
     let (mut width, mut height, rotation) = match video {
         Some(v) => (
-            v["width"].as_u64().unwrap_or(0) as u32,
+            shown_width(v["width"].as_u64().unwrap_or(0) as u32, &v["sample_aspect_ratio"]),
             v["height"].as_u64().unwrap_or(0) as u32,
             rotation(v),
         ),
@@ -239,6 +252,21 @@ mod tests {
         assert_eq!(info.duration, 12.5);
         assert!(info.has_audio);
         assert!((info.fps.unwrap() - 29.97).abs() < 0.01);
+    }
+
+    #[test]
+    fn wide_pixels_are_shown_wider() {
+        let j = json!({
+            "streams": [{ "codec_type": "video", "codec_name": "h264", "width": 1440, "height": 1080,
+                          "sample_aspect_ratio": "4:3", "duration": "3" }],
+            "format": { "format_name": "mov,mp4,m4a,3gp,3g2,mj2", "duration": "3" }
+        });
+        let info = parse(Path::new("hdv.mp4"), &j, 10).unwrap();
+        assert_eq!((info.width, info.height), (1920, 1080));
+        // Square pixels, or nothing said, leave it as stored.
+        assert_eq!(shown_width(1280, &json!("1:1")), 1280);
+        assert_eq!(shown_width(1280, &json!("0:1")), 1280);
+        assert_eq!(shown_width(1280, &Value::Null), 1280);
     }
 
     #[test]

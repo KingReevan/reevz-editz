@@ -1,13 +1,18 @@
 <script lang="ts">
-  // The timeline: a time ruler, the video track (V1) with pictures from the video, and its sound
-  // (A1). Click the ruler to move the playhead, click a clip to select it, drag a clip's edge to
-  // trim it, or use the blade to cut a clip in two. The canvas is redrawn only when the edit or
-  // the view changes; the playhead and guide lines are separate elements, so playing is cheap.
+  // The timeline: a time ruler, the picture track (V1) with pictures from the video, and the
+  // sound track (A1). Click the ruler to move the playhead. With the selection tool, click a clip
+  // to select it (with its linked sound or picture; Alt+click for just one), drag it to move it
+  // (hold Ctrl to re-order instead), click a gap to select it, and drag a clip's edge to trim it.
+  // The trim tool's edges ripple; the blade cuts a clip where you click.
+  //
+  // The canvas is redrawn only when the edit or the view changes; the playhead and guide lines
+  // are separate elements, so playing is cheap.
   import { untrack } from 'svelte';
   import { clamp, clock, clockTenths, timecode } from '$lib/core/format';
   import Icon from '$lib/ui/Icon.svelte';
-  import { clipIndexAt, clipLength, edges, nearest, trimEnd, trimStart, type Clip } from './timeline';
-  import { PAD_START, type EditVideoState, type Snapshot } from './state.svelte';
+  import * as tl from './timeline';
+  import type { Clip, Edge, Track } from './timeline';
+  import type { EditVideoState, Snapshot } from './state.svelte';
 
   let { s, onseek }: { s: EditVideoState; onseek: (seconds: number) => void } = $props();
 
@@ -18,16 +23,44 @@
   const AUDIO_Y = VIDEO_Y + VIDEO_H + 5;
   const AUDIO_H = 44;
   const HEIGHT = AUDIO_Y + AUDIO_H + 8;
+  const LANES: Record<Track, [number, number]> = { video: [VIDEO_Y, VIDEO_H], audio: [AUDIO_Y, AUDIO_H] };
   /** How close to a clip's edge grabs it. */
   const GRAB = 7;
   /** How close something must be to snap to it. */
   const SNAP = 9;
+  /** How far the pointer must travel before pressing a clip becomes dragging it. */
+  const DRAG_START = 4;
 
-  type Edge = { index: number; side: 'start' | 'end' };
   type Hover = { x: number; y: number };
   type Drag =
     | { kind: 'scrub' }
-    | { kind: 'trim'; edge: Edge; before: Snapshot; from: number; clip: Clip; targets: number[]; release: () => void };
+    | {
+        kind: 'trim';
+        main: Edge;
+        edges: Edge[];
+        before: Snapshot;
+        from: number;
+        ripple: boolean;
+        targets: number[];
+        release: () => void;
+      }
+    /** Pressed on a clip: becomes a move once the pointer travels. */
+    | { kind: 'press'; x: number; frame: number; id: number; reselect: (() => void) | null }
+    | {
+        kind: 'move';
+        before: Snapshot;
+        ids: number[];
+        moving: Clip[];
+        /** The edit with the moving clips taken out, for re-ordering. */
+        rest: Clip[];
+        /** Frames from the start of the moving clips to the pointer. */
+        grab: number;
+        first: number;
+        last: number;
+        targets: number[];
+        points: number[];
+        release: () => void;
+      };
 
   let canvas = $state<HTMLCanvasElement>();
   let lanes = $state<HTMLDivElement>();
@@ -36,11 +69,15 @@
   let hover = $state<Hover | null>(null);
   /** The clip edge under the pointer: kept apart from `hover` so the canvas redraws only when it changes. */
   let hoverEdge = $state<Edge | null>(null);
-  /** Timeline frame of a guide line showing what a drag snapped to. */
+  /** Timeline frame of a guide line showing what a drag snapped to, or where clips will go in. */
   let snapLine = $state<number | null>(null);
-  /** What a trim has changed, shown by the pointer while dragging. */
-  let trimNote = $state<{ x: number; text: string } | null>(null);
+  /** What a drag is doing, shown by the pointer. */
+  let note = $state<{ x: number; text: string } | null>(null);
   let drag = $state<Drag | null>(null);
+  /** True while a move re-orders (Ctrl held): the guide shows where the clips go in. */
+  let reordering = $state(false);
+  /** Where the pointer was last, so pressing or letting go of Ctrl mid-drag updates at once. */
+  let lastX = 0;
 
   const width = $derived(s.viewWidth);
   const fps = $derived(s.fps);
@@ -50,7 +87,8 @@
     return snapFrame(s.frameAt(hover.x), hover.x, targets()).frame;
   });
   const cursor = $derived.by(() => {
-    if (drag?.kind === 'trim' || (hoverEdge && s.tool === 'select')) return 'ew-resize';
+    if (drag?.kind === 'move') return 'grabbing';
+    if (drag?.kind === 'trim' || (hoverEdge && s.tool !== 'blade')) return 'ew-resize';
     if (s.tool === 'blade' && hover && hover.y >= VIDEO_Y) return 'crosshair';
     return 'default';
   });
@@ -147,16 +185,31 @@
       return;
     }
 
-    const e = edges(s.clips);
+    // A selected gap
+    const gap = s.gap;
+    if (gap) {
+      const [y, h] = LANES[gap.track];
+      const x0 = s.xOf(gap.from / fps);
+      const x1 = s.xOf(gap.to / fps);
+      g.fillStyle = color('--range');
+      g.fillRect(x0, y, x1 - x0, h);
+      g.strokeStyle = color('--select');
+      g.lineWidth = 1.5;
+      g.setLineDash([4, 3]);
+      g.strokeRect(x0 + 0.75, y + 0.75, x1 - x0 - 1.5, h - 1.5);
+      g.setLineDash([]);
+    }
+
     const selected = new Set(s.selected);
-    for (let i = 0; i < s.clips.length; i++) {
-      const x0 = s.xOf(e[i] / fps);
-      const x1 = s.xOf(e[i + 1] / fps);
+    for (const clip of s.clips) {
+      const x0 = s.xOf(clip.at / fps);
+      const x1 = s.xOf(tl.clipEnd(clip) / fps);
       if (x1 < -2 || x0 > width + 2) continue;
-      const clip = s.clips[i];
       const isSelected = selected.has(clip.id);
-      drawVideoClip(g, color, font, clip, x0, x1, isSelected);
-      if (s.source.hasAudio) drawAudioClip(g, color, clip, x0, x1, isSelected);
+      if (clip.track === 'video') drawVideoClip(g, color, font, clip, x0, x1, isSelected);
+      else drawAudioClip(g, color, clip, x0, x1, isSelected);
+      const offset = tl.syncOffset(s.clips, clip);
+      if (offset) drawOffset(g, color, font, offset, x0, x1, LANES[clip.track][0]);
     }
 
     // The marked range, over the clips
@@ -173,14 +226,16 @@
       g.globalAlpha = 1;
     }
 
-    // The edge under the pointer, or being dragged
-    const edge = drag?.kind === 'trim' ? drag.edge : s.tool === 'select' ? hoverEdge : null;
-    if (edge) {
-      const f = edge.side === 'start' ? e[edge.index] : e[edge.index + 1];
-      const x = s.xOf(f / fps);
-      g.fillStyle = color('--select');
+    // The edges under the pointer, or being dragged
+    const shown = drag?.kind === 'trim' ? drag.edges : s.tool !== 'blade' && hoverEdge ? [hoverEdge] : [];
+    g.fillStyle = color('--select');
+    for (const edge of shown) {
+      const clip = s.clips.find((c) => c.id === edge.id);
+      if (!clip) continue;
+      const [y, h] = LANES[clip.track];
+      const x = s.xOf((edge.side === 'start' ? clip.at : tl.clipEnd(clip)) / fps);
       g.beginPath();
-      g.roundRect(edge.side === 'start' ? x : x - 4, VIDEO_Y - 1, 4, AUDIO_Y + AUDIO_H + 2 - VIDEO_Y, 2);
+      g.roundRect(edge.side === 'start' ? x : x - 4, y - 1, 4, h + 2, 2);
       g.fill();
     }
   }
@@ -267,7 +322,7 @@
 
     // Its length, kept in view when the clip starts off screen
     if (w > 44) {
-      const label = clockTenths(clipLength(clip) / fps);
+      const label = clockTenths(tl.clipLength(clip) / fps);
       g.font = `600 11px ${font}`;
       const lx = Math.max(x0, 0) + 6;
       const tw = g.measureText(label).width;
@@ -327,6 +382,30 @@
     outline(g, color, x0, x1, AUDIO_Y, AUDIO_H, selected, '--clip-audio-line');
   }
 
+  /** How far a linked clip is out of step with its partner, in frames, as Resolve shows it. */
+  function drawOffset(
+    g: CanvasRenderingContext2D,
+    color: (n: string) => string,
+    font: string,
+    offset: number,
+    x0: number,
+    x1: number,
+    y: number,
+  ) {
+    const label = `${offset > 0 ? '+' : '−'}${Math.abs(offset)}`;
+    g.font = `700 10.5px ${font}`;
+    const tw = g.measureText(label).width;
+    const right = Math.min(x1, width) - 5;
+    if (right - tw - 8 < Math.max(x0, 0) + 4) return;
+    g.fillStyle = color('--danger');
+    g.beginPath();
+    g.roundRect(right - tw - 8, y + 4, tw + 8, 15, 4);
+    g.fill();
+    g.fillStyle = '#fff';
+    g.textAlign = 'right';
+    g.fillText(label, right - 4, y + 15);
+  }
+
   function outline(
     g: CanvasRenderingContext2D,
     color: (n: string) => string,
@@ -347,12 +426,17 @@
 
   // Pointer
 
-  /** Things worth snapping to: cuts, the playhead, and In and Out. */
-  function targets(exceptFrame?: number): number[] {
-    const list = edges(s.clips).concat(s.playheadFrame);
+  /** Things worth snapping to: cuts (except those of clips `skip`), the playhead, and In and Out. */
+  function targets(skip: readonly number[] = []): number[] {
+    const list = tl.edges(s.clips.filter((c) => !skip.includes(c.id))).concat(s.playheadFrame);
+    return list.concat(marks());
+  }
+
+  function marks(): number[] {
+    const list: number[] = [];
     if (s.markIn !== null) list.push(s.markIn);
     if (s.markOut !== null) list.push(s.markOut + 1);
-    return exceptFrame === undefined ? list : list.filter((f) => f !== exceptFrame);
+    return list;
   }
 
   /** `frame` (at pixel `x`), moved onto a nearby target when snapping is on. */
@@ -363,28 +447,52 @@
     return hit === null ? { frame, snapped: false } : { frame: hit, snapped: true };
   }
 
+  const nearest = tl.nearest;
+
+  /** The timeline frame under pixel `x`, not kept inside the timeline: a drag can go past its end. */
+  function frameUnder(x: number) {
+    return Math.max(0, Math.round(s.timeAt(x) * fps));
+  }
+
   function local(e: PointerEvent) {
     const r = canvas!.getBoundingClientRect();
     return { x: e.clientX - r.left, y: e.clientY - r.top };
   }
 
-  /** The clip edge within reach of pixel `x`, if any. */
+  /** The track at height `y`, or null over the ruler. */
+  function laneAt(y: number): Track | null {
+    if (y < VIDEO_Y - 2) return null;
+    return y < (VIDEO_Y + VIDEO_H + AUDIO_Y) / 2 ? 'video' : 'audio';
+  }
+
+  function clipUnder(x: number, y: number): Clip | null {
+    const track = laneAt(y);
+    return track ? tl.clipAt(s.clips, track, s.timeAt(x) * fps) : null;
+  }
+
+  /**
+   * The clip edge within reach of pixel `x` on the track at `y`. Where two clips touch, just right
+   * of the cut grabs the start of the clip after it and just left the end of the one before; next
+   * to a gap, either side grabs the edge.
+   */
   function edgeAt(x: number, y: number): Edge | null {
-    if (y < VIDEO_Y - 2 || !s.clips.length) return null;
-    const e = edges(s.clips);
+    const track = laneAt(y);
+    if (!track) return null;
+    const list = tl.onTrack(s.clips, track);
     let best: Edge | null = null;
     let bestDistance = GRAB + 1;
-    for (let i = 0; i < e.length; i++) {
-      const d = x - s.xOf(e[i] / fps);
-      // Just right of a cut grabs the start of the clip after it; just left, the end of the one before.
-      if (d >= 0 && d <= GRAB && i < s.clips.length && d < bestDistance) {
-        best = { index: i, side: 'start' };
+    const consider = (edge: Edge, d: number) => {
+      if (d <= GRAB && d < bestDistance) {
+        best = edge;
         bestDistance = d;
       }
-      if (d < 0 && -d <= GRAB && i > 0 && -d < bestDistance) {
-        best = { index: i - 1, side: 'end' };
-        bestDistance = -d;
-      }
+    };
+    for (const c of list) {
+      const end = tl.clipEnd(c);
+      const ds = x - s.xOf(c.at / fps);
+      const de = x - s.xOf(end / fps);
+      if (ds >= 0 || !list.some((o) => tl.clipEnd(o) === c.at)) consider({ id: c.id, side: 'start' }, Math.abs(ds));
+      if (de < 0 || !list.some((o) => o.at === end)) consider({ id: c.id, side: 'end' }, Math.abs(de));
     }
     return best;
   }
@@ -393,6 +501,7 @@
     if (!s.source || e.button !== 0) return;
     const { x, y } = local(e);
     canvas!.setPointerCapture(e.pointerId);
+    lastX = x;
 
     if (y < VIDEO_Y - 2) {
       drag = { kind: 'scrub' };
@@ -400,37 +509,46 @@
       return;
     }
     if (s.tool === 'blade') {
-      s.splitAt(snapFrame(s.frameAt(x), x, targets()).frame);
+      const clip = clipUnder(x, y);
+      if (clip) s.bladeAt(clip.id, snapFrame(s.frameAt(x), x, targets()).frame, e.altKey);
       return;
     }
     const edge = edgeAt(x, y);
-    if (edge) {
-      const e2 = edges(s.clips);
-      const from = edge.side === 'start' ? e2[edge.index] : e2[edge.index + 1];
-      // Cuts after a dragged end move along with it, so only what stays put is worth snapping to.
-      const list = targets(from).filter((f) => edge.side === 'start' || f < from || !e2.includes(f));
-      const release = s.holdZoom();
-      drag = { kind: 'trim', edge, before: s.snapshot(), from, clip: s.clips[edge.index], targets: list, release };
-      trim(x);
+    if (edge) return startTrim(edge, e.altKey, s.tool === 'trim', x);
+
+    const clip = clipUnder(x, y);
+    if (clip) {
+      const mode = e.ctrlKey || e.metaKey ? 'toggle' : e.shiftKey ? 'extend' : 'only';
+      // Pressing a clip that's already selected keeps the selection, so several can be dragged;
+      // letting go without dragging then selects just that one.
+      let reselect: (() => void) | null = null;
+      if (mode === 'only' && s.selected.includes(clip.id)) reselect = () => s.select(clip.id, 'only', e.altKey);
+      else s.select(clip.id, mode, e.altKey);
+      if (s.tool === 'select' && s.selected.includes(clip.id)) {
+        drag = { kind: 'press', x, frame: s.timeAt(x) * fps, id: clip.id, reselect };
+      }
       return;
     }
-    const f = s.frameAt(x);
-    if (s.clips.length && s.timeAt(x) < s.duration) {
-      const clip = s.clips[clipIndexAt(s.clips, f)];
-      s.select(clip.id, e.ctrlKey || e.metaKey ? 'toggle' : e.shiftKey ? 'extend' : 'only');
-    } else {
-      s.clearSelection();
-    }
+    const track = laneAt(y);
+    const gap = track ? tl.gapAt(s.clips, track, s.timeAt(x) * fps) : null;
+    if (gap) s.selectGap(gap);
+    else s.clearSelection();
   }
 
   function onpointermove(e: PointerEvent) {
     if (!s.source) return;
     const { x, y } = local(e);
+    lastX = x;
     if (drag?.kind === 'scrub') return scrubTo(x);
-    if (drag?.kind === 'trim') return trim(x);
+    if (drag?.kind === 'trim') return trimTo(x);
+    if (drag?.kind === 'move') return moveTo(x, e.ctrlKey || e.metaKey);
+    if (drag?.kind === 'press') {
+      if (Math.abs(x - drag.x) > DRAG_START) startMove(drag, x, e.ctrlKey || e.metaKey);
+      return;
+    }
     hover = { x, y };
-    const edge = s.tool === 'select' ? edgeAt(x, y) : null;
-    if (edge?.index !== hoverEdge?.index || edge?.side !== hoverEdge?.side) hoverEdge = edge;
+    const edge = s.tool !== 'blade' ? edgeAt(x, y) : null;
+    if (edge?.id !== hoverEdge?.id || edge?.side !== hoverEdge?.side) hoverEdge = edge;
     snapLine = bladeFrame !== null && s.snapping ? snapGuide(x) : null;
   }
 
@@ -440,14 +558,16 @@
   }
 
   function onpointerup() {
-    if (drag?.kind === 'trim') {
+    if (drag?.kind === 'trim' || drag?.kind === 'move') {
       s.commitFrom(drag.before);
       s.peek = null;
       drag.release();
+    } else if (drag?.kind === 'press') {
+      drag.reselect?.();
     }
     drag = null;
     snapLine = null;
-    trimNote = null;
+    note = null;
   }
 
   function onpointerleave() {
@@ -458,38 +578,142 @@
     }
   }
 
+  /** Ctrl switches a move between covering and re-ordering; Escape calls off a drag. */
+  function onkey(e: KeyboardEvent) {
+    if (drag?.kind === 'move' && (e.key === 'Control' || e.key === 'Meta')) moveTo(lastX, e.type === 'keydown');
+    if (e.type === 'keydown' && e.key === 'Escape' && (drag?.kind === 'move' || drag?.kind === 'trim')) {
+      e.stopPropagation();
+      s.showClips(drag.before.clips);
+      s.peek = null;
+      drag.release();
+      drag = null;
+      snapLine = null;
+      note = null;
+    }
+  }
+
   function scrubTo(x: number) {
     // The playhead snaps to cuts and marks, but not to itself.
-    const { frame, snapped } = snapFrame(s.frameAt(x), x, targets(s.playheadFrame));
+    const { frame, snapped } = snapFrame(s.frameAt(x), x, targets().filter((f) => f !== s.playheadFrame));
     snapLine = snapped ? frame : null;
     onseek(frame / fps);
   }
 
+  // Trimming
+
   /**
-   * Moves the dragged edge by however far the pointer has moved from it. Dragging an end makes
-   * the clip longer or shorter where the pointer is; dragging a start keeps the clip where it is
-   * on the timeline and changes which frame it starts on, and everything after it moves along.
+   * Grabs a clip edge, and the same edge of the clip linked to it unless `alone`. With `ripple`
+   * (the trim tool) what follows on the track moves with the edge.
    */
-  function trim(x: number) {
-    if (drag?.kind !== 'trim') return;
-    const { edge, before, from, clip, targets: list } = drag;
-    const { frame, snapped } = snapFrame(s.frameAt(x), x, list);
-    const delta = frame - from;
-    const clips =
-      edge.side === 'start'
-        ? trimStart(before.clips, edge.index, clip.start + delta)
-        : trimEnd(before.clips, edge.index, clip.end + delta, s.sourceFrames);
-    s.showClips(clips);
-    const now = clips[edge.index];
-    const moved = edge.side === 'start' ? now.start - clip.start : now.end - clip.end;
-    snapLine = snapped && edge.side === 'end' ? frame : null;
-    // The viewer shows the frame at the edge: the clip's new first or last frame.
-    s.peek = edge.side === 'start' ? now.start : now.end - 1;
-    const sign = moved > 0 ? '+' : moved < 0 ? '−' : '±';
-    trimNote = {
-      x: clamp(x, 60, width - 60),
-      text: `${sign}${timecode(Math.abs(moved), fps, true)} · ${clockTenths(clipLength(now) / fps)}`,
+  function startTrim(edge: Edge, alone: boolean, ripple: boolean, x: number) {
+    const clip = s.clips.find((c) => c.id === edge.id)!;
+    const other = alone ? null : tl.partner(s.clips, clip);
+    const from = edge.side === 'start' ? clip.at : tl.clipEnd(clip);
+    // What moves during the drag isn't worth snapping to.
+    const fixed = s.clips.filter((c) => c.id !== clip.id && c.id !== other?.id && (!ripple || tl.clipEnd(c) <= from));
+    const list = tl.edges(fixed).concat(s.playheadFrame, marks()).filter((f) => f !== from);
+    drag = {
+      kind: 'trim',
+      main: edge,
+      edges: other ? [edge, { id: other.id, side: edge.side }] : [edge],
+      before: s.snapshot(),
+      from,
+      ripple,
+      targets: list,
+      release: s.holdZoom(),
     };
+    trimTo(x);
+  }
+
+  /**
+   * Moves the grabbed edge to the pointer. With ripple, trimming a start keeps the clip where it
+   * is and changes which frame it starts on, and everything after it moves along.
+   */
+  function trimTo(x: number) {
+    if (drag?.kind !== 'trim') return;
+    const { main, edges, before, from, ripple, targets: list } = drag;
+    const { frame, snapped } = snapFrame(frameUnder(x), x, list);
+    const result = tl.trim(before.clips, edges, frame - from, ripple, s.sourceFrames);
+    s.showClips(result.clips);
+    const now = result.clips.find((c) => c.id === main.id)!;
+    snapLine = snapped && !(ripple && main.side === 'start') ? frame : null;
+    // The viewer shows the frame at the edge: the clip's new first or last frame.
+    s.peek = main.side === 'start' ? now.start : now.end - 1;
+    // How much longer or shorter the clip got, and its length now.
+    const was = before.clips.find((c) => c.id === main.id)!;
+    const longer = tl.clipLength(now) - tl.clipLength(was);
+    note = { x: clamp(x, 60, width - 60), text: `${signed(longer)} · ${clockTenths(tl.clipLength(now) / fps)}` };
+  }
+
+  // Moving
+
+  function startMove(press: Extract<Drag, { kind: 'press' }>, x: number, reorder: boolean) {
+    const before = s.snapshot();
+    const ids = s.selected;
+    const moving = before.clips.filter((c) => ids.includes(c.id));
+    if (!moving.length) return;
+    const first = Math.min(...moving.map((c) => c.at));
+    const tracks = [...new Set(moving.map((c) => c.track))];
+    const rest = tl.rippleRemove(before.clips, ids);
+    drag = {
+      kind: 'move',
+      before,
+      ids,
+      moving,
+      rest,
+      grab: press.frame - first,
+      first,
+      last: Math.max(...moving.map(tl.clipEnd)),
+      targets: targets(ids),
+      points: tl.insertPoints(rest, tracks),
+      release: s.holdZoom(),
+    };
+    moveTo(x, reorder);
+  }
+
+  /**
+   * Puts the dragged clips where the pointer is. Normally they cover what they land on and leave
+   * a gap behind (as in Resolve). With Ctrl they re-order: they go in at the nearest cut, the
+   * clips there move along to make room, and the gap they left closes.
+   */
+  function moveTo(x: number, reorder: boolean) {
+    if (drag?.kind !== 'move') return;
+    const { before, ids, moving, rest, grab, first, last, points } = drag;
+    const want = s.timeAt(x) * fps - grab;
+    const noteX = clamp(x, 80, width - 80);
+    reordering = reorder;
+    if (reorder) {
+      const at = nearest(want, points, Infinity) ?? 0;
+      s.showClips(tl.insertAt(rest, moving, at, s.ids));
+      snapLine = at;
+      note = { x: noteX, text: `Re-order · in at ${timecode(at, fps, true)}` };
+      return;
+    }
+    let d = Math.round(want) - first;
+    snapLine = null;
+    if (s.snapping) {
+      // Snap whichever end of the moving clips is nearer something.
+      const reach = (SNAP / s.zoom) * fps;
+      const a = nearest(first + d, drag.targets, reach);
+      const b = nearest(last + d, drag.targets, reach);
+      const da = a === null ? Infinity : a - (first + d);
+      const db = b === null ? Infinity : b - (last + d);
+      if (a !== null && Math.abs(da) <= Math.abs(db)) {
+        d += da;
+        snapLine = a;
+      } else if (b !== null) {
+        d += db;
+        snapLine = b;
+      }
+    }
+    const result = tl.moveOver(before.clips, ids, d, s.ids);
+    s.showClips(result.clips);
+    note = { x: noteX, text: `${signed(result.delta)} · Ctrl to re-order` };
+  }
+
+  function signed(frames: number) {
+    const sign = frames > 0 ? '+' : frames < 0 ? '−' : '±';
+    return `${sign}${timecode(Math.abs(frames), fps, true)}`;
   }
 
   // Toolbar
@@ -505,32 +729,49 @@
     s.zoomTo(s.fitZoom * Math.pow(s.maxZoom / s.fitZoom, v));
   }
 
+  // How much is cut out shows beside the video, so the toolbar keeps to the clip count.
   const summary = $derived.by(() => {
     if (!s.source) return '';
-    const n = s.clips.length;
-    const removed = Math.max(0, s.sourceFrames - s.frames) / fps;
-    const clips = `${n} clip${n === 1 ? '' : 's'}`;
-    return removed >= 0.05 ? `${clips} · ${clockTenths(removed)} cut out` : clips;
+    const n = s.clipCount;
+    return `${n} clip${n === 1 ? '' : 's'}`;
   });
+
+  const tools = [
+    { id: 'select', icon: 'pointer', title: 'Selection: click clips, drag them, drag their edges (A)' },
+    { id: 'trim', icon: 'trimTool', title: 'Trim: dragging an edge moves everything after it too (T)' },
+    { id: 'blade', icon: 'scissors', title: 'Blade: click a clip to cut it there (B)' },
+  ] as const;
 </script>
+
+<svelte:window onkeydown={onkey} onkeyup={onkey} />
 
 <section class="timeline" class:disabled={!s.source} aria-label="Timeline">
   <div class="toolbar">
     <div class="seg" role="group" aria-label="Tool">
-      <button class:on={s.tool === 'select'} onclick={() => (s.tool = 'select')} title="Selection: click clips, drag their edges (A)" aria-pressed={s.tool === 'select'}>
-        <Icon name="pointer" size={15} />
-      </button>
-      <button class:on={s.tool === 'blade'} onclick={() => (s.tool = 'blade')} title="Blade: click a clip to cut it there (B)" aria-pressed={s.tool === 'blade'}>
-        <Icon name="scissors" size={15} />
-      </button>
+      {#each tools as tool (tool.id)}
+        <button class:on={s.tool === tool.id} onclick={() => (s.tool = tool.id)} title={tool.title} aria-pressed={s.tool === tool.id}>
+          <Icon name={tool.icon} size={15} />
+        </button>
+      {/each}
     </div>
 
     <span class="sep"></span>
-    <button class="btn btn-sm" onclick={() => s.splitAtPlayhead()} disabled={!s.clips.length} title="Split the clip at the playhead (Ctrl+B)">
+    <button class="btn btn-sm" onclick={() => s.splitAtPlayhead()} disabled={!s.clips.length} title="Split at the playhead: the selected clips, or every clip there (Ctrl+B)">
       <Icon name="scissors" size={14} /> Split
     </button>
-    <button class="btn btn-sm" onclick={() => s.deleteSelected()} disabled={!s.canDelete} title="Delete the selected clips, or the range from In to Out. The gap closes. (Delete)">
+    <button class="btn btn-sm" onclick={() => s.deleteSelected(false)} disabled={!s.canDelete} title="Delete the selected clips, or In to Out, and leave a gap (Backspace)">
       <Icon name="trash" size={14} /> Delete
+    </button>
+    <button class="btn btn-sm" onclick={() => s.deleteSelected(true)} disabled={!s.canDelete} title="Ripple delete: remove them and close the gap (Delete)">
+      <Icon name="rippleDelete" size={14} /> Ripple delete
+    </button>
+    <button
+      class="btn btn-sm"
+      onclick={() => s.toggleLink()}
+      disabled={!s.linkAction}
+      title={s.linkAction === 'link' ? 'Link the selected picture and sound (Ctrl+Alt+L)' : 'Unlink: separate the sound from the picture (Ctrl+Alt+L)'}
+    >
+      <Icon name={s.linkAction === 'link' ? 'link' : 'unlink'} size={14} /> {s.linkAction === 'link' ? 'Link' : 'Unlink'}
     </button>
 
     <span class="sep"></span>
@@ -602,10 +843,10 @@
         <div class="guide blade" style:transform="translateX({Math.round(s.xOf(bladeFrame / fps))}px)" style:top="{VIDEO_Y - 4}px"></div>
       {/if}
       {#if snapLine !== null}
-        <div class="guide snap" style:transform="translateX({Math.round(s.xOf(snapLine / fps))}px)"></div>
+        <div class="guide snap" class:insert={drag?.kind === 'move' && reordering} style:transform="translateX({Math.round(s.xOf(snapLine / fps))}px)"></div>
       {/if}
-      {#if trimNote}
-        <span class="trim-note num" style:left="{trimNote.x}px">{trimNote.text}</span>
+      {#if note}
+        <span class="trim-note num" style:left="{note.x}px">{note.text}</span>
       {/if}
     </div>
   </div>
@@ -785,6 +1026,13 @@
   }
   .guide.snap {
     background: var(--select);
+  }
+  .guide.snap.insert {
+    left: -1px;
+    width: 3px;
+    border-radius: 2px;
+    background: var(--accent);
+    box-shadow: 0 0 0 1px rgb(0 0 0 / 0.3);
   }
   .trim-note {
     position: absolute;

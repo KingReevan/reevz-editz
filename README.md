@@ -2,15 +2,23 @@
 
 A fast personal video editor for making YouTube videos and Shorts.
 
-**Edit video**: cut parts out of a video on a timeline, as in the Edit page of DaVinci Resolve.
-Split clips with the blade or `Ctrl+B`, mark a range with `I` and `O`, delete clips or ranges
-(the rest closes up), trim clip edges, undo and redo, then export the rest as one MP4.
+**Edit video**: cut and arrange a video on a timeline, as in the Edit page of DaVinci Resolve,
+then export it as one MP4.
 
+- Split clips with the blade or `Ctrl+B`, and mark a range with `I` and `O`.
+- Delete clips or a range two ways, as in Resolve: `Backspace` leaves a gap, `Delete` (ripple
+  delete) closes it up. Click a gap and press either to close it.
+- Drag a clip to move it (it covers what it lands on); hold `Ctrl` while dragging to re-order
+  instead, and the other clips make room. `Alt+←`/`Alt+→` swap a clip with its neighbour.
+- A clip's picture and sound are linked. `Alt+click` picks one alone; **Unlink**
+  (`Ctrl+Alt+L`) separates the sound, so it can be moved, trimmed or deleted on its own. Linked
+  clips that drift out of step show by how many frames, in red.
+- Drag a clip's edge to trim it; with the trim tool (`T`) what follows moves along too.
 - The timeline shows the video's pictures and its sound's waveform, zooms from the whole video
-  down to single frames, and snaps to cuts, the playhead and the marks.
-- Playback runs straight across cuts, so what you hear and see is what you will export.
+  down to single frames, and snaps to cuts, the playhead and the marks. Undo and redo everything.
+- Playback runs straight across cuts and gaps, so what you hear and see is what you will export.
 - Every cut lands on its exact frame. The video is re-encoded as high-quality H.264 in one
-  FFmpeg pass: about 10× faster than real time at 1080p and 2.5× at 4K.
+  FFmpeg pass: about 10× faster than real time at 1080p and 2.5× at 4K, re-ordered or not.
 - The keyboard shortcuts are listed beside the timeline.
 
 **Song over video**: add part of a song to a video, or turn one image into a
@@ -65,9 +73,9 @@ src/                          the UI
   features/
     registry.ts               the list of tools; add or remove one here
     edit-video/               the timeline editor
-      timeline.ts             the rules for clips: split, delete, trim (no UI; tested)
+      timeline.ts             the rules for clips: split, delete, move, trim, link (no UI; tested)
       state.svelte.ts         the edit, the marks, undo and redo, and the timeline's zoom
-      Viewer.svelte           plays the edit across cuts with two <video>s taking turns
+      Viewer.svelte           plays the edit: <video>s and <audio>s taking turns at cuts
       Timeline.svelte         the tracks, drawn on a canvas, and the editing tools
       EditVideo.svelte        its screen and keyboard shortcuts
     song-over-video/          everything for this tool
@@ -90,7 +98,7 @@ src-tauri/src/                the Rust side
   features/
     edit_video/
       mod.rs                  the export command
-      plan.rs                 the one-pass FFmpeg cut, with tests
+      plan.rs                 the one-pass FFmpeg render of both tracks, with tests
       media_tests.rs          checks every kept frame of real exports
     song_over_video/
       mod.rs                  the export command

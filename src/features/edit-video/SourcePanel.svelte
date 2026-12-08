@@ -13,7 +13,7 @@
   });
 
   const original = $derived(s.sourceFrames / s.fps);
-  const removed = $derived(Math.max(0, original - s.duration));
+  const removed = $derived(s.cutFrames / s.fps);
 </script>
 
 <Card title="Video" icon="video">

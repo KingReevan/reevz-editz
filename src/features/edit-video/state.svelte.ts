@@ -1,6 +1,9 @@
 // Everything the Edit video screen knows, and the rules for changing it. Components read and
 // write this; the edit itself is plain data changed by the functions in timeline.ts, and every
 // change can be undone.
+//
+// Clicking a clip selects it with the clip linked to it (its sound or picture); Alt+click takes
+// just the one. What is selected is what gets deleted, moved, swapped or unlinked.
 import { errorMessage } from '$lib/core/errors';
 import { baseName } from '$lib/core/files';
 import { clamp } from '$lib/core/format';
@@ -13,7 +16,7 @@ import {
   type Waveform,
 } from '$lib/core/media';
 import * as tl from './timeline';
-import type { Clip } from './timeline';
+import type { Clip, Gap, Ids, Track } from './timeline';
 
 /** Frame rate assumed when a video doesn't say what it has (as in Rust's plan.rs). */
 const DEFAULT_FPS = 30;
@@ -24,7 +27,8 @@ export const PAD_END = 48;
 const MAX_FRAME_WIDTH = 32;
 const HISTORY_LIMIT = 300;
 
-export type Tool = 'select' | 'blade';
+/** Selection: click clips, drag them, trim their edges. Trim: edges ripple. Blade: click to cut. */
+export type Tool = 'select' | 'trim' | 'blade';
 
 export interface Notice {
   text: string;
@@ -54,6 +58,8 @@ export class EditVideoState {
   markOut = $state<number | null>(null);
   /** Ids of the selected clips. */
   selected = $state.raw<number[]>([]);
+  /** A selected gap, which Delete closes. Never at the same time as selected clips. */
+  gap = $state.raw<Gap | null>(null);
   tool = $state<Tool>('select');
   snapping = $state(true);
   undoCount = $state(0);
@@ -74,11 +80,16 @@ export class EditVideoState {
   /** True while the whole timeline is kept in view as its length changes. */
   fitted = $state(true);
   #zoom = $state(0);
+  /** True while a drag holds the scale still (see `holdZoom`). */
+  #held = $state(false);
 
   #undo: Snapshot[] = [];
   #redo: Snapshot[] = [];
   #nextId = 1;
+  #nextLink = 1;
   #openRequest = 0;
+  /** New clip ids and link numbers, for the functions in timeline.ts. */
+  readonly ids: Ids = { clip: () => this.#nextId++, link: () => this.#nextLink++ };
   #noticeTimer: ReturnType<typeof setTimeout> | undefined;
 
   // Facts
@@ -108,9 +119,19 @@ export class EditVideoState {
     return clamp(Math.floor(this.playhead * this.fps + 0.001), 0, this.frames);
   }
 
-  /** The source frame the viewer shows while stopped. */
+  /** The source frame the viewer shows while stopped; null over a gap in the picture. */
   get shownFrame() {
     return this.peek ?? tl.sourceFrameAt(this.clips, this.playheadFrame);
+  }
+
+  /** Frames of the original video that appear nowhere in the edit. */
+  get cutFrames() {
+    return Math.max(0, this.sourceFrames - tl.framesUsed(this.clips));
+  }
+
+  /** Clips on the timeline, counting a video clip and its sound as one. */
+  get clipCount() {
+    return new Set(this.clips.map((c) => c.link)).size;
   }
 
   /** Timeline frames from In up to (not including) the frame after Out, when both are set. */
@@ -122,17 +143,26 @@ export class EditVideoState {
   }
 
   get canDelete() {
-    return this.selected.length > 0 || this.markedRange !== null;
+    return this.selected.length > 0 || this.gap !== null || this.markedRange !== null;
   }
 
   get canExport() {
     return !!this.source && this.clips.length > 0;
   }
 
-  /** The clips as parts of the video in seconds, for the export. */
-  get keptParts() {
+  /** What Link/Unlink would do to the selection, if anything. */
+  get linkAction(): 'link' | 'unlink' | null {
+    const chosen = this.clips.filter((c) => this.selected.includes(c.id));
+    if (chosen.some((c) => tl.partner(this.clips, c))) return 'unlink';
+    return chosen.length === 2 && chosen[0].track !== chosen[1].track ? 'link' : null;
+  }
+
+  /** Each track's clips in seconds (where in the video, and where on the timeline), for the export. */
+  get exportTracks() {
     const fps = this.fps;
-    return this.clips.map((c) => ({ start: c.start / fps, end: c.end / fps }));
+    const pieces = (track: Track) =>
+      tl.onTrack(this.clips, track).map((c) => ({ at: c.at / fps, start: c.start / fps, end: c.end / fps }));
+    return { video: pieces('video'), audio: pieces('audio') };
   }
 
   // Opening a video
@@ -163,9 +193,15 @@ export class EditVideoState {
     this.filmstrip = null;
     this.wave = null;
     this.#nextId = 1;
-    this.clips = [{ id: this.#nextId++, start: 0, end: this.sourceFrames }];
+    this.#nextLink = 1;
+    const whole = { start: 0, end: this.sourceFrames, at: 0, link: this.#nextLink++ };
+    this.clips = [
+      { id: this.#nextId++, track: 'video', ...whole },
+      ...(info.hasAudio ? [{ id: this.#nextId++, track: 'audio' as const, ...whole }] : []),
+    ];
     this.markIn = this.markOut = this.peek = null;
     this.selected = [];
+    this.gap = null;
     this.#undo = [];
     this.#redo = [];
     this.#syncHistory();
@@ -237,6 +273,7 @@ export class EditVideoState {
     this.markOut = markOut;
     const ids = new Set(clips.map((c) => c.id));
     if (this.selected.some((id) => !ids.has(id))) this.selected = this.selected.filter((id) => ids.has(id));
+    this.gap = null;
     this.playhead = Math.min(this.playhead, this.duration);
   }
 
@@ -247,50 +284,94 @@ export class EditVideoState {
 
   // Editing
 
-  /** Shown live while a clip's edge is dragged; `commitFrom` records it when the drag ends. */
+  /** Shown live while a clip is dragged; `commitFrom` records it when the drag ends. */
   showClips(clips: Clip[]) {
     this.clips = clips;
   }
 
+  /** Splits the selected clips at the playhead, or every clip there when none are selected. */
   splitAtPlayhead() {
-    this.splitAt(this.playheadFrame);
+    const ids = this.selected.length ? tl.withLinks(this.clips, this.selected) : null;
+    this.splitAt(this.playheadFrame, ids);
   }
 
-  /** Cuts the clip under timeline frame `f` in two. */
-  splitAt(f: number) {
+  /** Cuts clips `ids` (or every clip) in two at timeline frame `f`. */
+  splitAt(f: number, ids: number[] | null = null) {
     if (!this.clips.length) return;
-    const next = tl.splitAt(this.clips, f, () => this.#nextId++);
+    const next = tl.splitAt(this.clips, f, ids, this.ids);
     if (next) this.#change({ clips: next });
-    else if (f <= 0 || f >= this.frames) this.#tell('Move the playhead over a clip to split it.', 'info');
-    else this.#tell("There's already a cut here.", 'info');
+    else if (this.clips.some((c) => f > c.at && f < tl.clipEnd(c))) this.#tell("There's already a cut here.", 'info');
+    else this.#tell('Move the playhead over a clip to split it.', 'info');
   }
 
-  /** Removes the selected clips or, with none selected, the range from In to Out. The timeline closes up. */
-  deleteSelected() {
+  /** The blade: cuts clip `id` and, unless `alone`, the clip linked to it. */
+  bladeAt(id: number, f: number, alone = false) {
+    this.splitAt(f, alone ? [id] : tl.withLinks(this.clips, [id]));
+  }
+
+  /**
+   * Removes the selected clips, the selected gap, or the range from In to Out. With `ripple`
+   * (Delete) what comes after moves back to close up; without (Backspace) a gap is left.
+   * A selected gap always closes.
+   */
+  deleteSelected(ripple: boolean) {
     const f = this.playheadFrame;
     if (this.selected.length) {
-      // The playhead moves back with the material after it.
-      const e = tl.edges(this.clips);
+      const ids = this.selected;
+      const main: Track = this.clips.some((c) => ids.includes(c.id) && c.track === 'video') ? 'video' : 'audio';
+      // The playhead moves back with what was after it.
       let shift = 0;
-      this.clips.forEach((c, i) => {
-        if (!this.selected.includes(c.id)) return;
-        if (e[i + 1] <= f) shift += e[i + 1] - e[i];
-        else if (e[i] < f) shift += f - e[i];
-      });
-      const clips = tl.removeClips(this.clips, this.selected);
+      if (ripple) {
+        for (const c of this.clips) {
+          if (!ids.includes(c.id) || c.track !== main) continue;
+          shift += Math.max(0, Math.min(f, tl.clipEnd(c)) - c.at);
+        }
+      }
       this.selected = [];
-      this.#change({ clips });
+      this.#change({ clips: ripple ? tl.rippleRemove(this.clips, ids) : tl.remove(this.clips, ids) });
       this.#playheadTo(f - shift);
+      return;
+    }
+    const gap = this.gap;
+    if (gap) {
+      this.#change({ clips: tl.closeGap(this.clips, gap) });
+      this.#playheadTo(f >= gap.to ? f - (gap.to - gap.from) : Math.min(f, gap.from));
       return;
     }
     const range = this.markedRange;
     if (range) {
       const [from, to] = range;
-      this.#change({ clips: tl.removeRange(this.clips, from, to, () => this.#nextId++), markIn: null, markOut: null });
-      this.#playheadTo(f >= to ? f - (to - from) : Math.min(f, from));
+      this.#change({ clips: tl.removeRange(this.clips, from, to, ripple, this.ids), markIn: null, markOut: null });
+      if (ripple) this.#playheadTo(f >= to ? f - (to - from) : Math.min(f, from));
       return;
     }
-    this.#tell('Select a clip, or mark In and Out (I and O), then press Delete.', 'info');
+    this.#tell('Select a clip or a gap, or mark In and Out (I and O), then delete.', 'info');
+  }
+
+  /** Unlinks the selected clips from their partners, or links a selected video clip and sound clip. */
+  toggleLink() {
+    const action = this.linkAction;
+    if (action === 'unlink') {
+      this.#change({ clips: tl.unlink(this.clips, this.selected, this.ids) });
+    } else if (action === 'link') {
+      this.#change({ clips: tl.link(this.clips, this.selected, this.ids)! });
+    } else {
+      this.#tell('Select a clip to unlink its sound, or a video clip and a sound clip to link.', 'info');
+    }
+  }
+
+  /** Swaps the selected clips with the clip before (-1) or after (1) them. */
+  swap(direction: -1 | 1) {
+    if (!this.selected.length) return this.#tell('Select a clip to move it.', 'info');
+    const next = tl.swap(this.clips, this.selected, direction, this.ids);
+    if (next) this.#change({ clips: next });
+    else this.#tell(`There's no clip ${direction < 0 ? 'before' : 'after'} it.`, 'info');
+  }
+
+  /** Moves the selected clips `frames` along, covering what they land on. */
+  nudge(frames: number) {
+    if (!this.selected.length) return;
+    this.#change({ clips: tl.moveOver(this.clips, this.selected, frames, this.ids).clips });
   }
 
   setMarkIn() {
@@ -307,26 +388,43 @@ export class EditVideoState {
     if (markIn !== this.markIn || markOut !== this.markOut) this.#change({ markIn, markOut });
   }
 
-  /** Selects a clip: alone, added or removed (`toggle`), or with every clip between it and the last selected (`extend`). */
-  select(id: number, mode: 'only' | 'toggle' | 'extend' = 'only') {
+  /**
+   * Selects clip `id` with the clip linked to it (just the one when `alone`): instead of what was
+   * selected, added or taken away (`toggle`), or with every clip between it and the last one
+   * selected on its track (`extend`).
+   */
+  select(id: number, mode: 'only' | 'toggle' | 'extend' = 'only', alone = false) {
+    const group = alone ? [id] : tl.withLinks(this.clips, [id]);
+    this.gap = null;
     if (mode === 'toggle') {
-      this.selected = this.selected.includes(id) ? this.selected.filter((x) => x !== id) : [...this.selected, id];
+      this.selected = this.selected.includes(id)
+        ? this.selected.filter((x) => !group.includes(x))
+        : [...new Set([...this.selected, ...group])];
     } else if (mode === 'extend' && this.selected.length) {
-      const index = (clipId: number) => this.clips.findIndex((c) => c.id === clipId);
-      const [a, b] = [index(this.selected[this.selected.length - 1]), index(id)].sort((x, y) => x - y);
-      const between = this.clips.slice(a, b + 1).map((c) => c.id);
-      this.selected = [...new Set([...this.selected, ...between])];
+      const clip = this.clips.find((c) => c.id === id)!;
+      const track = tl.onTrack(this.clips, clip.track);
+      const lastId = this.selected.findLast((x) => track.some((c) => c.id === x)) ?? id;
+      const [a, b] = [track.findIndex((c) => c.id === lastId), track.indexOf(clip)].sort((x, y) => x - y);
+      const between = track.slice(a, b + 1).map((c) => c.id);
+      this.selected = [...new Set([...this.selected, ...(alone ? between : tl.withLinks(this.clips, between))])];
     } else {
-      this.selected = [id];
+      this.selected = group;
     }
   }
 
+  selectGap(gap: Gap) {
+    this.selected = [];
+    this.gap = gap;
+  }
+
   selectAll() {
+    this.gap = null;
     this.selected = this.clips.map((c) => c.id);
   }
 
   clearSelection() {
     if (this.selected.length) this.selected = [];
+    this.gap = null;
   }
 
   /** The cut nearest before (-1) or after (1) the playhead, as a timeline frame. */
@@ -355,6 +453,7 @@ export class EditVideoState {
 
   /** Pixels per second of timeline. */
   get zoom() {
+    if (this.#held) return this.#zoom;
     return this.fitted ? this.fitZoom : clamp(this.#zoom, this.fitZoom, this.maxZoom);
   }
 
@@ -404,16 +503,17 @@ export class EditVideoState {
   }
 
   /**
-   * Keeps the scale still while something is dragged: when fitting, the timeline would otherwise
-   * rescale under the pointer as a clip grows or shrinks. Returns a function that lets it fit again.
+   * Keeps the scale still while something is dragged: as the timeline grows or shrinks, it would
+   * otherwise rescale under the pointer (to fit, or to stay at least as wide as the view).
+   * Returns a function that lets it go again.
    */
   holdZoom(): () => void {
-    if (!this.fitted) return () => {};
-    this.#zoom = this.fitZoom;
-    this.fitted = false;
+    this.#zoom = this.zoom;
+    this.#held = true;
     return () => {
-      this.fitted = true;
-      this.scroll = 0;
+      this.#held = false;
+      if (this.fitted) this.scroll = 0;
+      else this.#zoom = clamp(this.#zoom, this.fitZoom, this.maxZoom);
     };
   }
 
@@ -434,5 +534,8 @@ export class EditVideoState {
 
 function sameSnapshot(a: Snapshot, b: Snapshot) {
   if (a.markIn !== b.markIn || a.markOut !== b.markOut || a.clips.length !== b.clips.length) return false;
-  return a.clips.every((c, i) => c.id === b.clips[i].id && c.start === b.clips[i].start && c.end === b.clips[i].end);
+  return a.clips.every((c, i) => {
+    const d = b.clips[i];
+    return c.id === d.id && c.start === d.start && c.end === d.end && c.at === d.at && c.link === d.link;
+  });
 }

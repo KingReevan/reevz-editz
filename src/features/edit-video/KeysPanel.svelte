@@ -7,10 +7,15 @@
     [['←', '→'], 'One frame (with Shift: one second)'],
     [['↑', '↓'], 'Previous or next cut'],
     [['Ctrl', 'B'], 'Split at the playhead'],
+    [['A'], 'Selection: click, drag or trim clips'],
+    [['T'], 'Trim: edges move what follows too'],
     [['B'], 'Blade: click a clip to cut it'],
-    [['A'], 'Selection: click clips, drag edges'],
     [['I', 'O'], 'Mark In and Out'],
-    [['Delete'], 'Remove selected clips, or In to Out'],
+    [['Backspace'], 'Delete, leaving a gap'],
+    [['Delete'], 'Ripple delete: close the gap'],
+    [['Alt', '←'], 'Swap a clip with its neighbour (Alt+→)'],
+    [[',', '.'], 'Move a clip one frame'],
+    [['Ctrl', 'Alt', 'L'], 'Unlink or link sound'],
     [['Ctrl', 'Z'], 'Undo (Ctrl+Shift+Z: redo)'],
     [['Ctrl', '+'], 'Zoom in (Ctrl+−: out, Shift+Z: fit)'],
     [['N'], 'Snapping on or off'],
@@ -18,12 +23,15 @@
 </script>
 
 <Card title="Shortcuts" icon="keyboard">
-  <p class="tip">Click the ruler above the clips to move the playhead.</p>
+  <p class="tip">
+    Click the ruler to move the playhead. Drag a clip to move it; hold Ctrl while dragging to re-order. Alt+click
+    picks the picture or sound alone.
+  </p>
   <dl>
     {#each keys as [combo, action] (action)}
       <div>
         <dt>
-          {#each combo as key, i (key)}{#if i}<span class="plus">{combo[0] === 'Ctrl' ? '+' : '/'}</span>{/if}<kbd>{key}</kbd>{/each}
+          {#each combo as key, i (key)}{#if i}<span class="plus">{['Ctrl', 'Alt'].includes(combo[0]) ? '+' : '/'}</span>{/if}<kbd>{key}</kbd>{/each}
         </dt>
         <dd>{action}</dd>
       </div>

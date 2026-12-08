@@ -15,7 +15,7 @@ use serde::Serialize;
 use tauri::{ipc::Channel, State};
 
 use crate::{
-    engine::{ffmpeg, probe, render},
+    engine::{ffmpeg, probe, render, scratch::ScratchDir},
     error::AppResult,
     jobs::{JobEvent, Jobs},
 };
@@ -48,8 +48,14 @@ pub async fn edit_video_export(
     let source = probe::probe(Path::new(&request.source_path)).await?;
     let output = PathBuf::from(&request.output_path);
     let partial = render::partial_path(&output);
-    let target = plan::Target { write_to: &partial, aac_encoder: ffmpeg::aac_encoder().await };
+    // Holds the filter graph of a long edit, which is too long for a command line.
+    let scratch = ScratchDir::new(&format!("edit-video-{job_id}"))?;
+    let graph_path = scratch.path().join("graph.txt");
+    let target = plan::Target { write_to: &partial, aac_encoder: ffmpeg::aac_encoder().await, graph_path: &graph_path };
     let plan = plan::build(&request, &source, &target)?;
+    if let Some(graph) = &plan.graph_file {
+        std::fs::write(&graph_path, graph)?;
+    }
 
     let run = render::run_steps(&plan.steps, &job.token, |label, progress| {
         if let Some(label) = label {
