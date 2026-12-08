@@ -3,14 +3,12 @@
 
 use std::{path::PathBuf, time::Instant};
 
-use super::{
-    plan::{self, ExportRequest},
-    run_plan,
-};
+use super::plan::{self, ExportRequest};
 use crate::{
     engine::{
         ffmpeg,
         probe::{self, MediaKind},
+        render::run_steps,
         scratch::ScratchDir,
         waveform,
     },
@@ -62,7 +60,7 @@ async fn export(req: &ExportRequest) -> (plan::Plan, probe::MediaInfo, f64) {
     let started = Instant::now();
     let mut last = 0.0;
     let mut labels = Vec::new();
-    run_plan(&plan, &CancelToken::default(), |label, p| {
+    run_steps(&plan.steps, &CancelToken::default(), |label, p| {
         assert!(p >= last - 1e-9, "progress only goes forward ({last} then {p})");
         last = p;
         labels.extend(label.map(str::to_owned));
@@ -166,7 +164,7 @@ async fn cancel_stops_ffmpeg() {
         canceller.cancel();
     });
     let started = Instant::now();
-    let result = run_plan(&plan, &token, |_, _| {}).await;
+    let result = run_steps(&plan.steps, &token, |_, _| {}).await;
     assert!(matches!(result, Err(AppError::Cancelled)), "{result:?}");
     assert!(started.elapsed().as_secs_f64() < 3.0);
 }

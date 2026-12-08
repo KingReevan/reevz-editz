@@ -19,6 +19,22 @@ export function clockTenths(seconds: number): string {
   return `${m}:${s < 10 ? '0' : ''}${s.toFixed(1)}`;
 }
 
+/**
+ * A frame's time as hours, minutes, seconds and the frame within that second.
+ * Frame 1815 at 30 fps → "00:01:00:15"; `short` leaves out empty hours: "1:00:15".
+ * Counted in real time, so at 29.97 fps it matches the clock of the finished video.
+ */
+export function timecode(frame: number, fps: number, short = false): string {
+  const f = Math.max(0, Math.round(frame || 0));
+  const secs = Math.floor(f / fps + 1e-9);
+  const ff = f - Math.ceil(secs * fps - 1e-9);
+  const h = Math.floor(secs / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  const s = secs % 60;
+  if (short) return h ? `${h}:${pad(m)}:${pad(s)}:${pad(ff)}` : `${m}:${pad(s)}:${pad(ff)}`;
+  return `${pad(h)}:${pad(m)}:${pad(s)}:${pad(ff)}`;
+}
+
 /** 12.34 → "12.3 s" */
 export const secondsShort = (seconds: number) => `${(seconds || 0).toFixed(1)} s`;
 

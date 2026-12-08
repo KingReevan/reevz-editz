@@ -3,9 +3,9 @@
 use std::path::Path;
 
 use serde::Serialize;
-use tauri::{AppHandle, Manager};
+use tauri::{ipc::Response, AppHandle, Manager};
 
-use super::{ffmpeg, probe, waveform};
+use super::{ffmpeg, probe, thumbnails, waveform};
 use crate::error::{AppError, AppResult};
 
 #[derive(Serialize)]
@@ -43,4 +43,18 @@ pub async fn probe_media(app: AppHandle, path: String) -> AppResult<probe::Media
 #[tauri::command]
 pub async fn audio_waveform(path: String, bins: Option<usize>) -> AppResult<waveform::Waveform> {
     waveform::compute(Path::new(&path), bins.unwrap_or(1600)).await
+}
+
+/// Pictures along a video for its timeline, as one JPEG (see `thumbnails.rs` for the layout).
+#[tauri::command]
+pub async fn video_thumbnails(
+    path: String,
+    interval_ms: u32,
+    count: u32,
+    columns: u32,
+    height: u32,
+) -> AppResult<Response> {
+    let layout = thumbnails::Layout { interval_ms, count, columns, height };
+    let jpeg = thumbnails::filmstrip(Path::new(&path), layout).await?;
+    Ok(Response::new(jpeg))
 }

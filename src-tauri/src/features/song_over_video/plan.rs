@@ -15,7 +15,10 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::{
-    engine::probe::{MediaInfo, MediaKind},
+    engine::{
+        probe::{MediaInfo, MediaKind},
+        render::{check_output, Step},
+    },
     error::{AppError, AppResult},
 };
 
@@ -54,18 +57,6 @@ pub struct ExportRequest {
     pub original_volume: f64,
 }
 
-/// One FFmpeg run.
-#[derive(Debug)]
-pub struct Step {
-    /// Shown while it runs, such as "Adding the song".
-    pub label: &'static str,
-    pub args: Vec<String>,
-    /// Seconds of output it writes, to turn FFmpeg's progress into a fraction.
-    pub output_secs: f64,
-    /// Its share of the whole job's progress bar.
-    pub weight: f64,
-}
-
 #[derive(Debug)]
 pub struct Plan {
     pub steps: Vec<Step>,
@@ -89,7 +80,7 @@ pub struct Target<'a> {
 }
 
 pub fn build(req: &ExportRequest, visual: &MediaInfo, song: &MediaInfo, target: &Target) -> AppResult<Plan> {
-    check_output(req)?;
+    check_output(&req.output_path, &[&req.visual_path, &req.song_path])?;
     if !song.has_audio || song.duration <= 0.05 {
         return Err(AppError::user(format!("{} has no sound to use.", song.name)));
     }
@@ -236,17 +227,6 @@ pub fn fit_size(width: u32, height: u32) -> (u32, u32) {
 
 fn even(x: u32) -> u32 {
     (x & !1).max(2)
-}
-
-fn check_output(req: &ExportRequest) -> AppResult<()> {
-    let same = |a: &str, b: &str| a.replace('\\', "/").eq_ignore_ascii_case(&b.replace('\\', "/"));
-    if same(&req.output_path, &req.visual_path) || same(&req.output_path, &req.song_path) {
-        return Err(AppError::user("Choose a different name so your original file isn't replaced."));
-    }
-    match Path::new(&req.output_path).parent() {
-        Some(dir) if dir.as_os_str().is_empty() || dir.is_dir() => Ok(()),
-        _ => Err(AppError::user("The folder to save in doesn't exist.")),
-    }
 }
 
 fn volume(v: f64) -> f64 {

@@ -3,5 +3,7 @@
 pub mod commands;
 pub mod ffmpeg;
 pub mod probe;
+pub mod render;
 pub mod scratch;
+pub mod thumbnails;
 pub mod waveform;

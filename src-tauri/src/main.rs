@@ -26,8 +26,10 @@ fn main() {
             engine::commands::engine_status,
             engine::commands::probe_media,
             engine::commands::audio_waveform,
+            engine::commands::video_thumbnails,
             jobs::cancel_job,
             // Features
+            features::edit_video::edit_video_export,
             features::song_over_video::song_over_video_export,
         ])
         .run(tauri::generate_context!())

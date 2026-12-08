@@ -17,5 +17,7 @@
       "$features/*": ["./src/features/*"]
     }
   },
-  "include": ["src/**/*.ts", "src/**/*.svelte"]
+  "include": ["src/**/*.ts", "src/**/*.svelte"],
+  // Tests run in Node (`npm run test:ui`), which reads their TypeScript directly.
+  "exclude": ["src/**/*.test.ts"]
 }

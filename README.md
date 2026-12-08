@@ -2,7 +2,18 @@
 
 A fast personal video editor for making YouTube videos and Shorts.
 
-**Song over video** (the first tool): add part of a song to a video, or turn one image into a
+**Edit video**: cut parts out of a video on a timeline, as in the Edit page of DaVinci Resolve.
+Split clips with the blade or `Ctrl+B`, mark a range with `I` and `O`, delete clips or ranges
+(the rest closes up), trim clip edges, undo and redo, then export the rest as one MP4.
+
+- The timeline shows the video's pictures and its sound's waveform, zooms from the whole video
+  down to single frames, and snaps to cuts, the playhead and the marks.
+- Playback runs straight across cuts, so what you hear and see is what you will export.
+- Every cut lands on its exact frame. The video is re-encoded as high-quality H.264 in one
+  FFmpeg pass: about 10× faster than real time at 1080p and 2.5× at 4K.
+- The keyboard shortcuts are listed beside the timeline.
+
+**Song over video**: add part of a song to a video, or turn one image into a
 music video. Pick the part of the song on its waveform, preview it with the video, set the
 volumes, and export an MP4.
 
@@ -28,7 +39,8 @@ The installer is written to
 `%LOCALAPPDATA%\reevz-editz-target` rather than into OneDrive (see `scripts/env.mjs`).
 
 ```sh
-npm test             # Rust unit tests
+npm test             # UI unit tests, then Rust unit tests
+npm run test:ui      # only the UI unit tests (the timeline's rules)
 npm run test:media   # also runs real FFmpeg exports on generated clips
 npm run check        # type-checks the UI
 ```
@@ -52,6 +64,12 @@ src/                          the UI
   lib/ui/                     shared pieces: Card, Toggle, Slider, FileTile, Icon…
   features/
     registry.ts               the list of tools; add or remove one here
+    edit-video/               the timeline editor
+      timeline.ts             the rules for clips: split, delete, trim (no UI; tested)
+      state.svelte.ts         the edit, the marks, undo and redo, and the timeline's zoom
+      Viewer.svelte           plays the edit across cuts with two <video>s taking turns
+      Timeline.svelte         the tracks, drawn on a canvas, and the editing tools
+      EditVideo.svelte        its screen and keyboard shortcuts
     song-over-video/          everything for this tool
       index.ts                its name and icon in the sidebar
       state.svelte.ts         what it knows and its rules
@@ -65,9 +83,15 @@ src-tauri/src/                the Rust side
   engine/                     shared media tools
     ffmpeg.rs                 finds and runs FFmpeg
     probe.rs                  reads a file's size, length, rotation…
-    waveform.rs               the song's waveform
+    waveform.rs               a sound's waveform
+    thumbnails.rs             a video's pictures for the timeline, as one tiled image
+    render.rs                 runs an export's FFmpeg steps and writes the file safely
     scratch.rs                temporary folders for in-between files
   features/
+    edit_video/
+      mod.rs                  the export command
+      plan.rs                 the one-pass FFmpeg cut, with tests
+      media_tests.rs          checks every kept frame of real exports
     song_over_video/
       mod.rs                  the export command
       plan.rs                 the FFmpeg steps for an export, with tests
@@ -95,7 +119,8 @@ two jobs.
 
 ## Development notes
 
-- In development builds, `window.__reevz.songOverVideo` exposes the tool's state, and setting
+- In development builds, `window.__reevz.editVideo` and `window.__reevz.songOverVideo` expose
+  the tools' state, and setting
   `window.__reevzSavePath` answers the next save dialog. This lets automated checks drive the
   app through WebView2's DevTools port: start it with
   `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9223`.

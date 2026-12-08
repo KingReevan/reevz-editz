@@ -31,6 +31,15 @@
   --shadow: 0 1px 0 rgb(255 255 255 / 0.025) inset, 0 10px 30px rgb(0 0 0 / 0.22);
   --radius: 14px;
 
+  /* Timeline clips */
+  --clip-video: #272150;
+  --clip-video-line: #4d4399;
+  --clip-audio: #15352f;
+  --clip-audio-line: #2a6355;
+  --clip-audio-wave: #5bd6a0;
+  --select: #ffd36b;
+  --range: rgb(156 135 255 / 0.24);
+
   color-scheme: dark;
 }
 
@@ -62,6 +71,13 @@
     --warn-soft: rgb(212 150 0 / 0.12);
     --stage: #0b0a10;
     --shadow: 0 1px 2px rgb(28 26 46 / 0.05), 0 8px 24px rgb(28 26 46 / 0.05);
+    --clip-video: #dcd5fb;
+    --clip-video-line: #a598ee;
+    --clip-audio: #cdeee0;
+    --clip-audio-line: #86cfb0;
+    --clip-audio-wave: #1a8f5f;
+    --select: #d48a00;
+    --range: rgb(91 63 217 / 0.16);
     color-scheme: light;
   }
 }
