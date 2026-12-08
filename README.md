@@ -17,23 +17,28 @@ in the Edit page of DaVinci Resolve, then export it as one MP4.
 - **Inspector.** Set the selected picture's position, size and opacity, or put it in a corner as
   a picture-in-picture in one click; drag it in the viewer to move it, or drag a corner to resize
   it. Sound clips have a volume.
-- Split clips with the blade or `Ctrl+B`, and mark a range with `I` and `O`.
+- Split clips with the blade (`Shift`+click cuts every track) or at the playhead with `Ctrl+B`,
+  and mark a range with `I` and `O`.
 - Delete clips or a range two ways, as in Resolve: `Backspace` leaves a gap, `Delete` (ripple
   delete) closes it up. Click a gap and press either to close it.
 - Drag a clip to move it (it covers what it lands on); hold `Ctrl` while dragging to re-order
   instead, and the other clips make room. `Alt+←`/`Alt+→` swap a clip with its neighbour.
-- A clip's picture and sound are linked. `Alt+click` picks one alone; **Unlink**
-  (`Ctrl+Alt+L`) separates the sound, so it can be moved, trimmed or deleted on its own. Linked
-  clips that drift out of step show by how many frames, in red.
+- A video's picture and sound are separate clips from the moment it's put on the timeline:
+  click either one to move, trim, cut or delete it on its own. Each sound clip shows the name of
+  the video it came from. To work on both, drag a box across them from empty space (or
+  `Ctrl+click`): selected clips move and delete together, and their edges that line up trim
+  together.
 - Drag a clip's edge to trim it; with the trim tool (`T`) what follows moves along too.
 - The timeline shows each clip's pictures or waveform, zooms from the whole edit down to
   single frames, and snaps to cuts, the playhead and the marks. Undo and redo everything.
 - Playback lays the tracks over one another and mixes their sound as it plays, straight across
-  cuts and gaps, so what you hear and see is what you will export.
+  cuts and gaps, so what you hear and see is what you will export. The button at the bottom
+  right of the viewer (or `F`) plays it full screen; `Esc` leaves.
 - Every cut lands on its exact frame. The video is re-encoded as high-quality H.264 in one
   FFmpeg pass: about 10× faster than real time at 1080p and 2.5× at 4K, re-ordered or not.
   Overlays, other sizes and frame rates, and the sound mix are done in the same pass.
-- The keyboard shortcuts are listed beside the timeline.
+- Settings, at the bottom of the sidebar, lists every tool's keyboard shortcuts; other settings
+  will go there too.
 
 **Song over video**: add part of a song to a video, or turn one image into a
 music video. Pick the part of the song on its waveform, preview it with the video, set the
@@ -80,14 +85,15 @@ npm run check        # type-checks the UI
 
 ```
 src/                          the UI
-  App.svelte                  the window: sidebar of tools, and the open tool
+  App.svelte                  the window: sidebar of tools, and the open tool or Settings
   app.css                     colours, buttons and sliders (dark and light themes)
   lib/core/                   talking to Rust: media.ts, jobs.ts, files.ts, errors.ts
   lib/ui/                     shared pieces: Card, Toggle, Slider, FileTile, Icon…
+  settings/                   Settings: sections.ts lists its sections (Shortcuts first)
   features/
     registry.ts               the list of tools; add or remove one here
     edit-video/               the timeline editor
-      timeline.ts             the rules for clips and tracks: split, delete, move, trim, link,
+      timeline.ts             the rules for clips and tracks: split, delete, move and trim,
                               and what plays when (no UI; tested)
       state.svelte.ts         the media, the edit, the marks, undo and redo, and the zoom
       Viewer.svelte           plays the edit: a layer per video track (two <video>s taking
@@ -95,9 +101,9 @@ src/                          the UI
       Timeline.svelte         the tracks, drawn on a canvas, and the editing tools
       MediaPanel.svelte       the imported files, to drag onto the tracks
       InspectorPanel.svelte   position, size, opacity and volume of the selected clips
-      EditVideo.svelte        its screen and keyboard shortcuts
+      EditVideo.svelte        its screen and keyboard shortcuts (listed in shortcuts.ts)
     song-over-video/          everything for this tool
-      index.ts                its name and icon in the sidebar
+      index.ts                its name and icon in the sidebar, and its shortcuts
       state.svelte.ts         what it knows and its rules
       api.ts                  its Rust command
       SongOverVideo.svelte    its screen, built from Preview, Waveform, SongPart, …

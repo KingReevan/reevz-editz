@@ -16,8 +16,9 @@
 // A clip shows source frames `start` up to `end`, from timeline frame `at`. Clips on one track
 // never overlap, but they can sit in any order, show the same part twice, and have gaps between
 // them (nothing on that layer: what's below shows, or black and silence at the bottom). A video
-// clip and its sound are linked: they share `link`, and are selected, moved, trimmed and split
-// together until they are unlinked.
+// put on the timeline gives two clips, its picture and its sound, and they are independent from
+// then on: each is selected, moved, trimmed, split and deleted on its own (or together, when both
+// are selected).
 //
 // Every function returns a new list, sorted by track (V1, V2…, then A1, A2…) and then by position
 // (see `tidy`).
@@ -57,8 +58,6 @@ export interface Clip {
   readonly end: number;
   /** The timeline frame it starts at. */
   readonly at: number;
-  /** Clips with the same link belong together (a video clip and its sound). */
-  readonly link: number;
   /** Where a picture sits in the frame: `PLAIN` when not given. */
   readonly look?: Look;
   /** How loud a sound clip is, 0–1: 1 when not given. */
@@ -89,10 +88,9 @@ export interface Edge {
   readonly side: Side;
 }
 
-/** Hands out new clip ids and link numbers. */
+/** Hands out new clip ids. */
 export interface Ids {
   clip(): number;
-  link(): number;
 }
 
 /** The first and last source frames a clip may reach: all of a video, any amount of a picture. */
@@ -152,26 +150,6 @@ export function edges(clips: readonly Clip[]): number[] {
   return [...set].sort((a, b) => a - b);
 }
 
-/** `ids` and every clip linked to one of them. */
-export function withLinks(clips: readonly Clip[], ids: readonly number[]): number[] {
-  const links = new Set(clips.filter((c) => ids.includes(c.id)).map((c) => c.link));
-  return clips.filter((c) => links.has(c.link)).map((c) => c.id);
-}
-
-/** The clip linked to `c` (its sound, or its picture). */
-export function partner(clips: readonly Clip[], c: Clip): Clip | null {
-  return clips.find((o) => o.link === c.link && o.id !== c.id) ?? null;
-}
-
-/**
- * How many frames `c` is out of step with the clip it's linked to: positive when it plays later
- * than it should. 0 when in step, not linked, or linked to another file.
- */
-export function syncOffset(clips: readonly Clip[], c: Clip): number {
-  const p = partner(clips, c);
-  return p && p.source === c.source ? c.at - c.start - (p.at - p.start) : 0;
-}
-
 /** The lowest track of `kind` (up to `count`) that is empty from timeline frame `from` up to `to`; `count + 1` when none is. */
 export function freeTrack(clips: readonly Clip[], kind: Kind, from: number, to: number, count: number): number {
   for (let n = 1; n <= count; n++) {
@@ -181,18 +159,14 @@ export function freeTrack(clips: readonly Clip[], kind: Kind, from: number, to: 
   return count + 1;
 }
 
-/**
- * Cuts clips in two at timeline frame `f`: those in `ids`, or every clip there when `ids` is
- * null. A linked pair cut at the same place gives two linked pairs. Null when nothing was cut.
- */
+/** Cuts clips in two at timeline frame `f`: those in `ids`, or every clip there when `ids` is null. Null when nothing was cut. */
 export function splitAt(clips: readonly Clip[], f: number, ids: readonly number[] | null, make: Ids): Clip[] | null {
-  const links = new Map<number, number>();
   let cut = false;
   const out: Clip[] = [];
   for (const c of clips) {
     if (c.at < f && f < clipEnd(c) && (!ids || ids.includes(c.id))) {
       const at = c.start + (f - c.at);
-      out.push({ ...c, end: at }, { ...c, id: make.clip(), start: at, at: f, link: newLink(links, c.link, make) });
+      out.push({ ...c, end: at }, { ...c, id: make.clip(), start: at, at: f });
       cut = true;
     } else {
       out.push(c);
@@ -254,8 +228,8 @@ export function closeGap(clips: readonly Clip[], gap: Gap): Clip[] {
 }
 
 /**
- * Moves clip edges by `delta` frames, all by the same amount (a clip and its sound are trimmed
- * together), as far as every one of them can go. A clip can't reach past its file's `bounds`,
+ * Moves clip edges by `delta` frames, all by the same amount (selected clips that line up are
+ * trimmed together), as far as every one of them can go. A clip can't reach past its file's `bounds`,
  * and keeps at least one frame.
  * - Normal: a clip's edge moves into empty space or leaves a gap; nothing else moves, and it
  *   can't cover its neighbour.
@@ -319,6 +293,26 @@ export function trim(
 }
 
 /**
+ * The edges a trim takes hold of: `edge`, and when its clip is one of `ids` (the selection), the
+ * same edge of every other clip of `ids` that lines up with it, such as a picture's sound.
+ */
+export function edgesWith(clips: readonly Clip[], edge: Edge, ids: readonly number[]): Edge[] {
+  const c = clips.find((x) => x.id === edge.id);
+  if (!c || !ids.includes(c.id)) return [edge];
+  const place = (x: Clip) => (edge.side === 'start' ? x.at : clipEnd(x));
+  const out = [edge];
+  for (const o of clips) {
+    if (o.id !== c.id && ids.includes(o.id) && place(o) === place(c)) out.push({ id: o.id, side: edge.side });
+  }
+  return out;
+}
+
+/** The clips that reach into timeline frames `from` up to `to` on any of `tracks`. */
+export function clipsIn(clips: readonly Clip[], tracks: readonly Track[], from: number, to: number): Clip[] {
+  return clips.filter((c) => tracks.includes(c.track) && c.at < to && clipEnd(c) > from);
+}
+
+/**
  * Moves clips `ids` along by `delta` frames (not before the start), and onto other tracks when
  * `to` says so. Where they land they cover what was there, which is cut away, as in DaVinci
  * Resolve; where they were is left empty. Returns the clips and how far they really moved.
@@ -341,13 +335,12 @@ export function moveOver(
 /** Puts new clips on the timeline where they say, covering (cutting away) whatever is there. */
 export function place(clips: readonly Clip[], adding: readonly Clip[], make: Ids): Clip[] {
   let rest = clips.slice();
-  const links = new Map<number, number>();
-  for (const p of adding) rest = cutOut(rest, p.track, p.at, clipEnd(p), links, make);
+  for (const p of adding) rest = cutOut(rest, p.track, p.at, clipEnd(p), make);
   return tidy([...rest, ...adding]);
 }
 
 /** Empties timeline frames `from` up to `to` of one track, cutting clips that reach into it. */
-function cutOut(clips: readonly Clip[], track: Track, from: number, to: number, links: Map<number, number>, make: Ids): Clip[] {
+function cutOut(clips: readonly Clip[], track: Track, from: number, to: number, make: Ids): Clip[] {
   const out: Clip[] = [];
   for (const c of clips) {
     if (c.track !== track || clipEnd(c) <= from || c.at >= to) {
@@ -362,7 +355,6 @@ function cutOut(clips: readonly Clip[], track: Track, from: number, to: number, 
         id: keepsLeft ? make.clip() : c.id,
         start: c.start + (to - c.at),
         at: to,
-        link: keepsLeft ? newLink(links, c.link, make) : c.link,
       });
     }
   }
@@ -413,19 +405,6 @@ export function swap(clips: readonly Clip[], ids: readonly number[], direction: 
   }
   const prev = others.findLast((c) => clipEnd(c) <= first);
   return prev ? insertAt(rest, moving, prev.at, make) : null;
-}
-
-/** Unlinks clips `ids`: each can then be selected, moved and trimmed on its own. */
-export function unlink(clips: readonly Clip[], ids: readonly number[], make: Ids): Clip[] {
-  return clips.map((c) => (ids.includes(c.id) && partner(clips, c) ? { ...c, link: make.link() } : c));
-}
-
-/** Links one picture clip and one sound clip (from `ids`) so they go together again. Null for any other choice. */
-export function link(clips: readonly Clip[], ids: readonly number[], make: Ids): Clip[] | null {
-  const chosen = clips.filter((c) => ids.includes(c.id));
-  if (chosen.length !== 2 || kindOf(chosen[0].track) === kindOf(chosen[1].track)) return null;
-  const shared = make.link();
-  return clips.map((c) => (ids.includes(c.id) ? { ...c, link: shared } : c));
 }
 
 /**
@@ -551,16 +530,6 @@ export function nearest(value: number, targets: readonly number[], reach: number
     if (d <= reach && (best === null || d < Math.abs(best - value))) best = t;
   }
   return best;
-}
-
-/** The same new link for every clip that had `old`, so pieces of a linked pair stay paired. */
-function newLink(links: Map<number, number>, old: number, make: Ids): number {
-  let next = links.get(old);
-  if (next === undefined) {
-    next = make.link();
-    links.set(old, next);
-  }
-  return next;
 }
 
 function clamp(v: number, lo: number, hi: number) {

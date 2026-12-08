@@ -9,12 +9,15 @@
   // so a split alone never jumps. Still pictures show in an image element.
   //
   // Sound that is a picture's own, in step with it (the usual case), plays from that video
-  // element itself, so it can't drift. Other sound (unlinked and moved, a song, or under a hidden
+  // element itself, so it can't drift. Other sound (moved away from its picture, a song, or under a hidden
   // track) plays from two audio elements per sound track that take turns the same way. The
   // lowest playing layer is the clock; everything else is kept in step with it.
   //
   // With a picture clip selected, a box with corner handles shows where it is: drag it to move
   // the picture, drag a corner to make it bigger or smaller.
+  //
+  // The button at the bottom right shows the stage full screen (the window goes full screen
+  // with it); there the pointer and the button hide while the mouse is still during playback.
   import { untrack } from 'svelte';
   import { clamp, timecode } from '$lib/core/format';
   import Icon from '$lib/ui/Icon.svelte';
@@ -495,7 +498,7 @@
 
   /** The selected picture under the playhead, and where it is in the frame box (pixels). */
   const handle = $derived.by(() => {
-    if (s.playing || !box.w) return null;
+    if (s.playing || full || !box.w) return null;
     const f = s.playheadFrame;
     const clip = s.selectedPictures.findLast((c) => !s.isOff(c.track) && c.at <= f && f < tl.clipEnd(c));
     const m = clip ? s.mediaOf(clip.source) : undefined;
@@ -556,11 +559,53 @@
 
   const round = (v: number, places: number) => Math.round(v * 10 ** places) / 10 ** places;
 
+  // Full screen
+
+  let stage = $state<HTMLDivElement>();
+  let full = $state(false);
+  /** The mouse hasn't moved for a moment (in full screen). */
+  let idle = $state(false);
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+
+  export function toggleFullscreen() {
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    else stage?.requestFullscreen().catch(() => {});
+  }
+
+  function onfullscreenchange() {
+    full = !!stage && document.fullscreenElement === stage;
+    wake();
+  }
+
+  /** Shows the pointer and the button again, until the mouse rests. */
+  function wake() {
+    idle = false;
+    clearTimeout(idleTimer);
+    if (full) idleTimer = setTimeout(() => (idle = true), 2000);
+  }
+
+  function onfullbutton(e: MouseEvent) {
+    // Space must play, not press this button again.
+    (e.currentTarget as HTMLElement).blur();
+    toggleFullscreen();
+  }
+
   const facts = $derived(s.hasMedia ? `${s.format.width}×${s.format.height} · ${Math.round(s.fps * 100) / 100} fps` : '');
 </script>
 
+<svelte:document {onfullscreenchange} />
+
 <div class="viewer">
-  <div class="stage" bind:clientWidth={stageW} bind:clientHeight={stageH}>
+  <!-- svelte-ignore a11y_no_static_element_interactions (the mouse moving only shows the pointer again) -->
+  <div
+    class="stage"
+    class:full
+    class:idle={full && idle && s.playing}
+    bind:this={stage}
+    bind:clientWidth={stageW}
+    bind:clientHeight={stageH}
+    onpointermove={wake}
+  >
     {#if s.hasMedia}
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
       <div class="frame" style:width="{box.w}px" style:height="{box.h}px" onclick={toggle}>
@@ -611,6 +656,15 @@
           </div>
         {/if}
       </div>
+
+      <button
+        class="full-btn"
+        onclick={onfullbutton}
+        title={full ? 'Exit full screen (F or Esc)' : 'Full screen (F)'}
+        aria-label={full ? 'Exit full screen' : 'Full screen'}
+      >
+        <Icon name={full ? 'exitFullscreen' : 'fullscreen'} size={16} />
+      </button>
     {/if}
 
     {#if s.loading && !s.clips.length}
@@ -680,6 +734,52 @@
     background: #000;
     overflow: hidden;
     cursor: pointer;
+  }
+  .stage.full {
+    border: 0;
+    border-radius: 0;
+    background: #000;
+  }
+  .stage.idle,
+  .stage.idle .frame {
+    cursor: none;
+  }
+
+  .full-btn {
+    position: absolute;
+    right: 10px;
+    bottom: 10px;
+    display: grid;
+    place-items: center;
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    border: 1px solid rgb(255 255 255 / 0.14);
+    border-radius: 9px;
+    background: rgb(10 10 14 / 0.6);
+    color: #f1effa;
+    cursor: pointer;
+    opacity: 0.8;
+    transition:
+      opacity 0.2s,
+      background 0.12s;
+  }
+  .full-btn:hover {
+    opacity: 1;
+    background: rgb(10 10 14 / 0.85);
+  }
+  .full-btn:focus-visible {
+    opacity: 1;
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .stage.full .full-btn {
+    right: 18px;
+    bottom: 18px;
+  }
+  .stage.idle .full-btn {
+    opacity: 0;
+    pointer-events: none;
   }
   .layer {
     position: absolute;

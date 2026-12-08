@@ -4,10 +4,12 @@
   // A1, and are all heard together. Each track's header can hide or mute it, or remove it.
   //
   // Click the ruler to move the playhead. With the selection tool, click a clip to select it
-  // (with its linked sound or picture; Alt+click for just one), drag it to move it, along and
-  // onto other tracks (above the top one makes a new track; hold Ctrl to re-order instead), click
-  // a gap to select it, and drag a clip's edge to trim it. The trim tool's edges ripple; the blade
-  // cuts a clip where you click. Files dragged from the media pool land where they are dropped.
+  // (a video's picture and its sound are separate clips), drag across empty space to select every
+  // clip in a box, drag a clip to move it, along and onto other tracks (above the top one makes a
+  // new track; hold Ctrl to re-order instead), click a gap to select it, and drag a clip's edge to
+  // trim it (with the selected clips whose edges line up). The trim tool's edges ripple; the blade
+  // cuts a clip where you click, or every track with Shift. Files dragged from the media pool land
+  // where they are dropped.
   //
   // The canvases are redrawn only when the edit or the view changes; the playhead and guide lines
   // are separate elements, so playing is cheap.
@@ -60,6 +62,8 @@
       }
     /** Pressed on a clip: becomes a move once the pointer travels. */
     | { kind: 'press'; x: number; y: number; frame: number; id: number; reselect: (() => void) | null }
+    /** Pressed on empty space: dragging draws a box, and selects the clips it touches (and `base`). */
+    | { kind: 'box'; x: number; y: number; base: number[] }
     | {
         kind: 'move';
         before: Snapshot;
@@ -92,6 +96,8 @@
   /** What a drag is doing, shown by the pointer. */
   let note = $state<{ x: number; text: string } | null>(null);
   let drag = $state<Drag | null>(null);
+  /** The selection box being dragged, in canvas pixels. */
+  let box = $state<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
   /** True while a move re-orders (Ctrl held): the guide shows where the clips go in. */
   let reordering = $state(false);
   /** Where the pointer was last, so pressing or letting go of Ctrl mid-drag updates at once. */
@@ -364,8 +370,6 @@
       if (row.kind === 'video') drawPicture(g, color, font, clip, m, row, x0, x1, selected.has(clip.id));
       else drawSound(g, color, font, clip, m, row, x0, x1, selected.has(clip.id));
       g.globalAlpha = 1;
-      const offset = tl.syncOffset(s.clips, clip);
-      if (offset && row.h >= 30) drawOffset(g, color, font, offset, x0, x1, row.y);
     }
 
     // The marked range, over the clips
@@ -419,6 +423,18 @@
         g.lineWidth = 1.5;
         g.stroke();
       }
+    }
+
+    // The selection box
+    if (box) {
+      g.fillStyle = color('--accent');
+      g.globalAlpha = 0.12;
+      g.fillRect(box.x0, box.y0, box.x1 - box.x0, box.y1 - box.y0);
+      g.globalAlpha = 0.9;
+      g.strokeStyle = color('--accent');
+      g.lineWidth = 1;
+      g.strokeRect(Math.round(box.x0) + 0.5, Math.round(box.y0) + 0.5, Math.round(box.x1 - box.x0) - 1, Math.round(box.y1 - box.y0) - 1);
+      g.globalAlpha = 1;
     }
   }
 
@@ -512,23 +528,26 @@
       }
       g.fill();
     }
-    if (h > 20 && m?.info.kind === 'audio') label(g, font, clip, m, x0, x1, y + 3);
+    // Its file's name: the song, or the video this sound came from.
+    if (h > 20) label(g, font, clip, m, x0, x1, y + 3);
     g.restore();
     outline(g, color, x0, x1, y, h, selected, '--clip-audio-line');
   }
 
-  /** A clip's file name and length, kept in view when the clip starts off screen. */
+  /**
+   * A clip's file name and length, in its top left corner and kept in view when the clip starts
+   * off screen. Short of room, the length goes first, then the name is shortened.
+   */
   function label(g: CanvasRenderingContext2D, font: string, clip: Clip, m: Media | undefined, x0: number, x1: number, y: number) {
-    const w = x1 - x0;
-    if (w <= 44) return;
     const length = clockTenths(tl.clipLength(clip) / fps);
     g.font = `600 11px ${font}`;
     const lx = Math.max(x0, 0) + 6;
     const room = Math.min(x1, width) - lx - 10;
+    if (room < 24) return;
     let text = m ? `${m.info.name} · ${length}` : length;
-    if (g.measureText(text).width > room) text = length;
+    if (g.measureText(text).width > room) text = shorten(g, m ? m.info.name : length, room);
+    if (!text) return;
     const tw = g.measureText(text).width;
-    if (tw > room) return;
     g.fillStyle = 'rgb(10 9 16 / 0.62)';
     g.beginPath();
     g.roundRect(lx - 4, y, tw + 8, 16, 4);
@@ -538,28 +557,12 @@
     g.fillText(text, lx, y + 12);
   }
 
-  /** How far a linked clip is out of step with its partner, in frames, as Resolve shows it. */
-  function drawOffset(
-    g: CanvasRenderingContext2D,
-    color: (n: string) => string,
-    font: string,
-    offset: number,
-    x0: number,
-    x1: number,
-    y: number,
-  ) {
-    const text = `${offset > 0 ? '+' : '−'}${Math.abs(offset)}`;
-    g.font = `700 10.5px ${font}`;
-    const tw = g.measureText(text).width;
-    const right = Math.min(x1, width) - 5;
-    if (right - tw - 8 < Math.max(x0, 0) + 4) return;
-    g.fillStyle = color('--danger');
-    g.beginPath();
-    g.roundRect(right - tw - 8, y + 4, tw + 8, 15, 4);
-    g.fill();
-    g.fillStyle = '#fff';
-    g.textAlign = 'right';
-    g.fillText(text, right - 4, y + 15);
+  /** `text` cut short with an ellipsis to fit in `room` pixels; empty when even a little won't fit. */
+  function shorten(g: CanvasRenderingContext2D, text: string, room: number) {
+    if (g.measureText(text).width <= room) return text;
+    let keep = text.length - 1;
+    while (keep >= 3 && g.measureText(`${text.slice(0, keep).trimEnd()}…`).width > room) keep--;
+    return keep >= 3 ? `${text.slice(0, keep).trimEnd()}…` : '';
   }
 
   function outline(
@@ -683,11 +686,13 @@
 
     if (s.tool === 'blade') {
       const clip = clipUnder(x, y);
-      if (clip) s.bladeAt(clip.id, snapFrame(s.frameAt(x), x, targets()).frame, e.altKey);
+      const frame = snapFrame(s.frameAt(x), x, targets()).frame;
+      if (e.shiftKey) s.splitAt(frame);
+      else if (clip) s.bladeAt(clip.id, frame);
       return;
     }
     const edge = edgeAt(x, y);
-    if (edge) return startTrim(edge, e.altKey, s.tool === 'trim', x);
+    if (edge) return startTrim(edge, s.tool === 'trim', x);
 
     const clip = clipUnder(x, y);
     if (clip) {
@@ -695,17 +700,23 @@
       // Pressing a clip that's already selected keeps the selection, so several can be dragged;
       // letting go without dragging then selects just that one.
       let reselect: (() => void) | null = null;
-      if (mode === 'only' && s.selected.includes(clip.id)) reselect = () => s.select(clip.id, 'only', e.altKey);
-      else s.select(clip.id, mode, e.altKey);
+      if (mode === 'only' && s.selected.includes(clip.id)) reselect = () => s.select(clip.id, 'only');
+      else s.select(clip.id, mode);
       if (s.tool === 'select' && s.selected.includes(clip.id)) {
         drag = { kind: 'press', x, y, frame: s.timeAt(x) * fps, id: clip.id, reselect };
       }
       return;
     }
+    // Empty space: a click selects the gap there (or nothing); a drag draws a selection box.
+    // With Ctrl or Shift the box adds to what is selected.
+    const adding = e.ctrlKey || e.metaKey || e.shiftKey;
     const row = rowAt(y);
     const gap = row ? tl.gapAt(s.clips, row.track, s.timeAt(x) * fps) : null;
-    if (gap) s.selectGap(gap);
-    else s.clearSelection();
+    if (!adding) {
+      if (gap) s.selectGap(gap);
+      else s.clearSelection();
+    }
+    drag = { kind: 'box', x, y, base: adding ? s.selected : [] };
   }
 
   function onpointermove(e: PointerEvent) {
@@ -715,6 +726,7 @@
     lastY = y;
     if (drag?.kind === 'trim') return trimTo(x);
     if (drag?.kind === 'move') return moveTo(x, y, e.ctrlKey || e.metaKey);
+    if (drag?.kind === 'box') return boxTo(x, y);
     if (drag?.kind === 'press') {
       if (Math.abs(x - drag.x) > DRAG_START || Math.abs(y - drag.y) > DRAG_START) startMove(drag, x, y, e.ctrlKey || e.metaKey);
       return;
@@ -739,6 +751,7 @@
       drag.reselect?.();
     }
     drag = null;
+    box = null;
     snapLine = null;
     note = null;
   }
@@ -765,6 +778,18 @@
     }
   }
 
+  /** Stretches the selection box to the pointer, and selects every clip it touches. */
+  function boxTo(x: number, y: number) {
+    if (drag?.kind !== 'box') return;
+    if (!box && Math.abs(x - drag.x) <= DRAG_START && Math.abs(y - drag.y) <= DRAG_START) return;
+    const [x0, x1] = [Math.min(drag.x, x), Math.max(drag.x, x)];
+    const [y0, y1] = [Math.min(drag.y, y), Math.max(drag.y, y)];
+    box = { x0, y0, x1, y1 };
+    const tracks = rows.filter((r) => r.y < y1 && r.y + r.h > y0).map((r) => r.track);
+    const touched = tl.clipsIn(s.clips, tracks, s.timeAt(x0) * fps, s.timeAt(x1) * fps).map((c) => c.id);
+    s.selectMany([...new Set([...drag.base, ...touched])]);
+  }
+
   function scrubTo(x: number) {
     // The playhead snaps to cuts and marks, but not to itself.
     const { frame, snapped } = snapFrame(s.frameAt(x), x, targets().filter((f) => f !== s.playheadFrame));
@@ -775,20 +800,21 @@
   // Trimming
 
   /**
-   * Grabs a clip edge, and the same edge of the clip linked to it unless `alone`. With `ripple`
-   * (the trim tool) what follows on the track moves with the edge.
+   * Grabs a clip edge, and when the clip is selected, the same edge of the other selected clips
+   * that line up with it (a picture and its sound, say). With `ripple` (the trim tool) what
+   * follows on the track moves with the edge.
    */
-  function startTrim(edge: Edge, alone: boolean, ripple: boolean, x: number) {
+  function startTrim(edge: Edge, ripple: boolean, x: number) {
     const clip = s.clips.find((c) => c.id === edge.id)!;
-    const other = alone ? null : tl.partner(s.clips, clip);
+    const edges = tl.edgesWith(s.clips, edge, s.selected);
     const from = edge.side === 'start' ? clip.at : tl.clipEnd(clip);
     // What moves during the drag isn't worth snapping to.
-    const fixed = s.clips.filter((c) => c.id !== clip.id && c.id !== other?.id && (!ripple || tl.clipEnd(c) <= from));
+    const fixed = s.clips.filter((c) => !edges.some((e) => e.id === c.id) && (!ripple || tl.clipEnd(c) <= from));
     const list = tl.edges(fixed).concat(s.playheadFrame, marks()).filter((f) => f !== from);
     drag = {
       kind: 'trim',
       main: edge,
-      edges: other ? [edge, { id: other.id, side: edge.side }] : [edge],
+      edges,
       before: s.snapshot(),
       from,
       ripple,
@@ -952,9 +978,9 @@
   });
 
   const tools = [
-    { id: 'select', icon: 'pointer', title: 'Selection: click clips, drag them, drag their edges (A)' },
+    { id: 'select', icon: 'pointer', title: 'Selection: click clips, drag across empty space to select several, drag clips and their edges (A)' },
     { id: 'trim', icon: 'trimTool', title: 'Trim: dragging an edge moves everything after it too (T)' },
-    { id: 'blade', icon: 'scissors', title: 'Blade: click a clip to cut it there (B)' },
+    { id: 'blade', icon: 'scissors', title: 'Blade: click a clip to cut it there; Shift+click cuts every track (B)' },
   ] as const;
 </script>
 
@@ -979,14 +1005,6 @@
     </button>
     <button class="btn btn-sm" onclick={() => s.deleteSelected(true)} disabled={!s.canDelete} title="Ripple delete: remove them and close the gap (Delete)">
       <Icon name="rippleDelete" size={14} /> Ripple delete
-    </button>
-    <button
-      class="btn btn-sm"
-      onclick={() => s.toggleLink()}
-      disabled={!s.linkAction}
-      title={s.linkAction === 'link' ? 'Link the selected picture and sound (Ctrl+Alt+L)' : 'Unlink: separate the sound from the picture (Ctrl+Alt+L)'}
-    >
-      <Icon name={s.linkAction === 'link' ? 'link' : 'unlink'} size={14} /> {s.linkAction === 'link' ? 'Link' : 'Unlink'}
     </button>
 
     <span class="sep"></span>

@@ -2,8 +2,11 @@
   import { features } from '$features/registry';
   import { engine, refreshEngine } from '$lib/core/engine.svelte';
   import Icon from '$lib/ui/Icon.svelte';
+  import Settings from './settings/Settings.svelte';
 
-  let activeId = $state(features[0]?.id ?? '');
+  /** The open tool's id, or SETTINGS. */
+  const SETTINGS = 'settings';
+  let activeId = $state(features[0]?.id ?? SETTINGS);
   refreshEngine();
 
   /** "ffmpeg version 8.1.1-full_build-www.gyan.dev Copyright…" → "FFmpeg 8.1.1" */
@@ -39,16 +42,29 @@
       {/each}
     </nav>
 
-    <div class="engine" class:bad={engine.status && !engine.status.ready}>
-      {#if !engine.status}
-        <span class="dot"></span> Starting…
-      {:else if engine.status.ready}
-        <span class="dot"></span>
-        <span title={engine.status.ffmpegVersion ?? ''}>{ffmpegLabel}</span>
-      {:else}
-        <span class="dot"></span>
-        <span title={engine.status.message ?? ''}>FFmpeg not found</span>
-      {/if}
+    <div class="foot">
+      <div class="engine" class:bad={engine.status && !engine.status.ready}>
+        {#if !engine.status}
+          <span class="dot"></span> Starting…
+        {:else if engine.status.ready}
+          <span class="dot"></span>
+          <span title={engine.status.ffmpegVersion ?? ''}>{ffmpegLabel}</span>
+        {:else}
+          <span class="dot"></span>
+          <span title={engine.status.message ?? ''}>FFmpeg not found</span>
+        {/if}
+      </div>
+
+      <button
+        class="nav-item"
+        class:active={activeId === SETTINGS}
+        aria-current={activeId === SETTINGS ? 'page' : undefined}
+        title="Shortcuts, and every other setting"
+        onclick={() => (activeId = SETTINGS)}
+      >
+        <Icon name="settings" size={18} />
+        <span>Settings</span>
+      </button>
     </div>
   </aside>
 
@@ -65,6 +81,9 @@
         <f.component active={f.id === activeId} />
       </div>
     {/each}
+    <div class="feature" hidden={activeId !== SETTINGS}>
+      <Settings />
+    </div>
   </main>
 </div>
 
@@ -150,12 +169,18 @@
     color: var(--accent);
   }
 
+  .foot {
+    display: grid;
+    gap: 4px;
+    margin-top: auto;
+    padding-top: 10px;
+    border-top: 1px solid var(--line);
+  }
   .engine {
     display: flex;
     align-items: center;
     gap: 8px;
-    margin-top: auto;
-    padding: 8px 10px;
+    padding: 4px 10px;
     font-size: 12px;
     color: var(--faint);
   }

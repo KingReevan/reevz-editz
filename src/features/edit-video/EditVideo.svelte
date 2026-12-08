@@ -6,7 +6,6 @@
   import type { FeatureProps } from '../types';
   import ExportPanel from './ExportPanel.svelte';
   import InspectorPanel from './InspectorPanel.svelte';
-  import KeysPanel from './KeysPanel.svelte';
   import MediaPanel from './MediaPanel.svelte';
   import Timeline from './Timeline.svelte';
   import Viewer from './Viewer.svelte';
@@ -67,7 +66,7 @@
     return !['checkbox', 'radio', 'button'].includes(type);
   }
 
-  /** Keyboard shortcuts, following DaVinci Resolve where it has one. */
+  /** Keyboard shortcuts, following DaVinci Resolve where it has one. Settings lists them from shortcuts.ts: change both together. */
   function onkeydown(e: KeyboardEvent) {
     if (!active || !s.hasMedia || !viewer || ownKey(e)) return;
     const v = viewer;
@@ -82,7 +81,7 @@
         if (key === '=' || key === '+') return () => s.zoomBy(1.6);
         if (key === '-') return () => s.zoomBy(1 / 1.6);
         if (key === 'a') return () => s.selectAll();
-        if (e.altKey && key === 'l') return () => s.toggleLink();
+        if (key === 'f') return () => v.toggleFullscreen();
         // Ctrl+Shift+, and Ctrl+Shift+. (as in Resolve): swap the selected clips with their neighbour.
         if (key === '<' || (e.shiftKey && key === ',')) return () => s.swap(-1);
         if (key === '>' || (e.shiftKey && key === '.')) return () => s.swap(1);
@@ -137,6 +136,8 @@
           return () => (s.tool = 'blade');
         case 'n':
           return () => (s.snapping = !s.snapping);
+        case 'f':
+          return () => v.toggleFullscreen();
         case 'z':
           return e.shiftKey ? () => s.zoomToFit() : null;
         case '=':
@@ -145,7 +146,7 @@
         case '-':
           return () => s.zoomBy(1 / 1.6);
         case 'Escape':
-          return () => s.clearSelection();
+          return document.fullscreenElement ? () => v.toggleFullscreen() : () => s.clearSelection();
         default:
           return null;
       }
@@ -180,7 +181,6 @@
     <MediaPanel {s} onimport={pick} />
     <InspectorPanel {s} />
     <ExportPanel {s} onBeforeExport={() => viewer?.stop()} />
-    <KeysPanel />
   </aside>
 
   <div class="timeline-area">

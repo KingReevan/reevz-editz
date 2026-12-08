@@ -9,8 +9,9 @@ import {
   edges,
   freeTrack,
   gapAt,
+  clipsIn,
+  edgesWith,
   insertAt,
-  link,
   lookOf,
   looseSound,
   moveOver,
@@ -25,33 +26,29 @@ import {
   sourceFrameAt,
   splitAt,
   swap,
-  syncOffset,
   totalLength,
   trim,
-  unlink,
-  withLinks,
   type Clip,
   type Ids,
 } from './timeline.ts';
 
-/** A fresh id maker: clips from 100, links from 50. */
+/** A fresh id maker: clips from 100. */
 const ids = (): Ids => {
   let clip = 100;
-  let lnk = 50;
-  return { clip: () => clip++, link: () => lnk++ };
+  return { clip: () => clip++ };
 };
 
-/** Linked pairs, one after another from timeline frame 0, from [start, end] source ranges. Video ids 1, 2…; their sound 11, 12… */
+/** Pictures and their sound, one after another from timeline frame 0, from [start, end] source ranges. Picture ids 1, 2…; their sound 11, 12… */
 function pairs(...ranges: [number, number][]): Clip[] {
   const out: Clip[] = [];
   let at = 0;
   ranges.forEach(([start, end], i) => {
-    out.push({ id: i + 1, track: 'V1', source: 0, start, end, at, link: i + 1 });
+    out.push({ id: i + 1, track: 'V1', source: 0, start, end, at });
     at += end - start;
   });
   at = 0;
   ranges.forEach(([start, end], i) => {
-    out.push({ id: i + 11, track: 'A1', source: 0, start, end, at, link: i + 1 });
+    out.push({ id: i + 11, track: 'A1', source: 0, start, end, at });
     at += end - start;
   });
   return out;
@@ -76,26 +73,25 @@ test('measures the timeline and finds what is under a frame', () => {
   assert.equal(totalLength([]), 0);
 });
 
-test('splitting cuts a clip and its sound, and the halves stay paired', () => {
+test('splitting cuts every clip there, or only the chosen ones', () => {
   const list = splitAt(pairs([0, 100]), 40, null, ids())!;
   assert.deepEqual(layout(list), ['0:0-40', '40:40-100']);
   assert.deepEqual(layout(list, 'A1'), ['0:0-40', '40:40-100']);
-  const [v1, v2, a1, a2] = list;
-  assert.equal(v1.link, a1.link);
-  assert.equal(v2.link, a2.link);
-  assert.notEqual(v1.link, v2.link);
-  // Only the chosen clips, and nothing at a cut or outside the clips.
-  assert.deepEqual(layout(splitAt(pairs([0, 100]), 40, [11], ids())!, 'V1'), ['0:0-100']);
+  // Only the chosen clips: the sound alone, not its picture.
+  const sound = splitAt(pairs([0, 100]), 40, [11], ids())!;
+  assert.deepEqual(layout(sound, 'V1'), ['0:0-100']);
+  assert.deepEqual(layout(sound, 'A1'), ['0:0-40', '40:40-100']);
+  // Nothing at a cut or outside the clips.
   assert.equal(splitAt(list, 40, null, ids()), null);
   assert.equal(splitAt(list, 100, null, ids()), null);
 });
 
 test('delete leaves a gap; ripple delete closes it', () => {
   const list = pairs([0, 100], [200, 250], [300, 330]);
-  const lifted = remove(list, withLinks(list, [2]));
+  const lifted = remove(list, [2, 12]);
   assert.deepEqual(layout(lifted), ['0:0-100', '150:300-330']);
   assert.deepEqual(layout(lifted, 'A1'), ['0:0-100', '150:300-330']);
-  const rippled = rippleRemove(list, withLinks(list, [2]));
+  const rippled = rippleRemove(list, [2, 12]);
   assert.deepEqual(layout(rippled), ['0:0-100', '100:300-330']);
   assert.deepEqual(layout(rippled, 'A1'), ['0:0-100', '100:300-330']);
   // Removing only the sound moves only the sound track.
@@ -159,7 +155,7 @@ test('a normal trim stops at the neighbour; a ripple trim moves what follows', (
 test('moving a clip covers what it lands on and leaves a gap behind', () => {
   const list = pairs([0, 100], [200, 250], [300, 330]);
   // The last clip (30 frames) dropped at timeline frame 20, over the first.
-  const { clips, delta } = moveOver(list, withLinks(list, [3]), -130, ids());
+  const { clips, delta } = moveOver(list, [3, 13], -130, ids());
   assert.equal(delta, -130);
   assert.deepEqual(layout(clips), ['0:0-20', '20:300-330', '50:50-100', '100:200-250']);
   assert.deepEqual(layout(clips, 'A1'), ['0:0-20', '20:300-330', '50:50-100', '100:200-250']);
@@ -169,28 +165,40 @@ test('moving a clip covers what it lands on and leaves a gap behind', () => {
 
 test('clips can be re-ordered: insert and swap', () => {
   const list = pairs([0, 10], [20, 30], [40, 50]);
-  const moving = list.filter((c) => withLinks(list, [3]).includes(c.id));
-  const rest = rippleRemove(list, withLinks(list, [3]));
+  const moving = list.filter((c) => [3, 13].includes(c.id));
+  const rest = rippleRemove(list, [3, 13]);
   const first = insertAt(rest, moving, 0, ids());
   assert.deepEqual(layout(first), ['0:40-50', '10:0-10', '20:20-30']);
   assert.deepEqual(layout(first, 'A1'), ['0:40-50', '10:0-10', '20:20-30']);
 
-  assert.deepEqual(layout(swap(list, withLinks(list, [1]), 1, ids())!), ['0:20-30', '10:0-10', '20:40-50']);
-  assert.deepEqual(layout(swap(list, withLinks(list, [3]), -1, ids())!, 'A1'), ['0:0-10', '10:40-50', '20:20-30']);
+  assert.deepEqual(layout(swap(list, [1, 11], 1, ids())!), ['0:20-30', '10:0-10', '20:40-50']);
+  assert.deepEqual(layout(swap(list, [3, 13], -1, ids())!, 'A1'), ['0:0-10', '10:40-50', '20:20-30']);
   assert.equal(swap(list, [1, 11], -1, ids()), null);
   assert.equal(swap(list, [3, 13], 1, ids()), null);
 });
 
-test('sound can be unlinked, moved out of step, and linked again', () => {
-  const list = pairs([0, 100]);
-  const apart = unlink(list, [11], ids());
-  assert.deepEqual(withLinks(apart, [1]), [1]);
-  const moved = moveOver(apart, [11], 12, ids()).clips;
-  assert.equal(syncOffset(moved, moved[0]), 0);
-  const back = link(moved, [1, 11], ids())!;
-  assert.equal(syncOffset(back, back[1]), 12);
-  assert.equal(syncOffset(back, back[0]), -12);
-  assert.equal(link(moved, [1], ids()), null);
+test("a video's sound is its own clip: moved, trimmed and deleted apart from the picture", () => {
+  const list = pairs([0, 100], [200, 250]);
+  // Moving or deleting the sound leaves the picture where it is.
+  const moved = moveOver(list, [11], 12, ids()).clips;
+  assert.deepEqual(layout(moved), ['0:0-100', '100:200-250']);
+  // It covers what it lands on: the start of the next sound clip.
+  assert.deepEqual(layout(moved, 'A1'), ['12:0-100', '112:212-250']);
+  assert.deepEqual(layout(remove(list, [12])), ['0:0-100', '100:200-250']);
+  assert.deepEqual(layout(remove(list, [12]), 'A1'), ['0:0-100']);
+  // A trim takes just the edge grabbed, unless the clip is selected with others lined up there.
+  assert.deepEqual(edgesWith(list, { id: 1, side: 'end' }, []), [{ id: 1, side: 'end' }]);
+  assert.deepEqual(edgesWith(list, { id: 1, side: 'end' }, [1, 11, 12]), [
+    { id: 1, side: 'end' },
+    { id: 11, side: 'end' },
+  ]);
+  // Selected but not lined up: just the one.
+  assert.deepEqual(edgesWith(moved, { id: 1, side: 'end' }, [1, 11]), [{ id: 1, side: 'end' }]);
+  // Not selected itself: just the one, whatever else is.
+  assert.deepEqual(edgesWith(list, { id: 2, side: 'start' }, [1, 11]), [{ id: 2, side: 'start' }]);
+  // A selection box over frames 90–110 of V1 and A1 touches all four; over A1 alone, its two.
+  assert.deepEqual(clipsIn(list, ['V1', 'A1'], 90, 110).map((c) => c.id), [1, 2, 11, 12]);
+  assert.deepEqual(clipsIn(list, ['A1'], 100, 101).map((c) => c.id), [12]);
 });
 
 test('playback: runs, sound the picture plays, and sound that plays on its own', () => {
@@ -211,14 +219,14 @@ test('playback: runs, sound the picture plays, and sound that plays on its own',
   ]);
 
   // The second sound clip slid 10 frames later: it plays on its own, past the picture's end.
-  const slid = moveOver(unlink(list, [12], ids()), [12], 10, ids()).clips;
+  const slid = moveOver(list, [12], 10, ids()).clips;
   const carried = carries(slid, ['V1'], ['A1']);
   assert.deepEqual(carried, [{ video: 'V1', audio: 'A1', from: 0, to: 100 }]);
   assert.deepEqual(looseSound(slid, 'A1', carried), [{ source: 0, start: 200, end: 300, at: 110 }]);
   assert.equal(totalLength(slid), 210);
 
   // A run ends where the file changes, even if the frames would follow on.
-  const other: Clip = { id: 9, track: 'V1', source: 1, start: 100, end: 150, at: 100, link: 9 };
+  const other: Clip = { id: 9, track: 'V1', source: 1, start: 100, end: 150, at: 100 };
   assert.equal(runs([...pairs([0, 100]), other], 'V1').length, 2);
   assert.equal(runs([...pairs([0, 100]), other], 'V1', (c) => c.source === 0).length, 1);
 });
@@ -240,7 +248,7 @@ test('a picture plays its sound once, from the lowest track', () => {
 test('clips move between tracks and cover what they land on', () => {
   const list = pairs([0, 100]);
   // A logo on V2 over the middle, with no sound.
-  const logo: Clip = { id: 5, track: 'V2', source: 1, start: 0, end: 30, at: 40, link: 5 };
+  const logo: Clip = { id: 5, track: 'V2', source: 1, start: 0, end: 30, at: 40 };
   const withLogo = place(list, [logo], ids());
   assert.deepEqual(layout(withLogo), ['0:0-100']);
   assert.deepEqual(layout(withLogo, 'V2'), ['40:0-30']);
@@ -266,8 +274,8 @@ test('clips move between tracks and cover what they land on', () => {
 test('a track can be taken away, and the ones above move down', () => {
   const list = [
     ...pairs([0, 100]),
-    { id: 5, track: 'V2', source: 1, start: 0, end: 30, at: 0, link: 5 },
-    { id: 6, track: 'V3', source: 2, start: 0, end: 30, at: 0, link: 6 },
+    { id: 5, track: 'V2', source: 1, start: 0, end: 30, at: 0 },
+    { id: 6, track: 'V3', source: 2, start: 0, end: 30, at: 0 },
   ];
   const out = dropTrack(list, 'V2');
   assert.deepEqual(out.map((c) => `${c.id}:${c.track}`), ['1:V1', '6:V2', '11:A1']);
@@ -291,7 +299,7 @@ test('the look of a picture survives cuts and moves', () => {
 });
 
 test('a picture can be made as long as wanted', () => {
-  const still: Clip = { id: 1, track: 'V2', source: 3, start: 0, end: 150, at: 30, link: 1 };
+  const still: Clip = { id: 1, track: 'V2', source: 3, start: 0, end: 150, at: 30 };
   const forever = () => [-Infinity, Infinity] as const;
   assert.deepEqual(layout(trim([still], [{ id: 1, side: 'end' }], 1000, false, forever).clips, 'V2'), ['30:0-1150']);
   // Its start can reach back before its first frame, to the start of the timeline.
