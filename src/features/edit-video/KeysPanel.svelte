@@ -18,20 +18,22 @@
     [['Ctrl', 'Alt', 'L'], 'Unlink or link sound'],
     [['Ctrl', 'Z'], 'Undo (Ctrl+Shift+Z: redo)'],
     [['Ctrl', '+'], 'Zoom in (Ctrl+−: out, Shift+Z: fit)'],
+    [['Shift', 'Wheel'], 'Scroll up and down the tracks'],
     [['N'], 'Snapping on or off'],
   ];
 </script>
 
 <Card title="Shortcuts" icon="keyboard">
   <p class="tip">
-    Click the ruler to move the playhead. Drag a clip to move it; hold Ctrl while dragging to re-order. Alt+click
-    picks the picture or sound alone.
+    Click the ruler to move the playhead. Drag a clip to move it, along or up and down tracks (above the top one
+    makes a new track); hold Ctrl while dragging to re-order. Alt+click picks the picture or sound alone. Higher
+    video tracks show over lower ones.
   </p>
   <dl>
     {#each keys as [combo, action] (action)}
       <div>
         <dt>
-          {#each combo as key, i (key)}{#if i}<span class="plus">{['Ctrl', 'Alt'].includes(combo[0]) ? '+' : '/'}</span>{/if}<kbd>{key}</kbd>{/each}
+          {#each combo as key, i (key)}{#if i}<span class="plus">{['Ctrl', 'Alt', 'Shift'].includes(combo[0]) ? '+' : '/'}</span>{/if}<kbd>{key}</kbd>{/each}
         </dt>
         <dd>{action}</dd>
       </div>

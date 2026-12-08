@@ -2,9 +2,21 @@
 
 A fast personal video editor for making YouTube videos and Shorts.
 
-**Edit video**: cut and arrange a video on a timeline, as in the Edit page of DaVinci Resolve,
-then export it as one MP4.
+**Edit video**: cut, arrange and layer videos, pictures and songs on a timeline of tracks, as
+in the Edit page of DaVinci Resolve, then export it as one MP4.
 
+- **Tracks and layers.** Any number of video tracks (V1, V2…) and sound tracks (A1, A2…).
+  Higher video tracks are drawn over lower ones; all sound tracks are heard together. Drag a
+  clip up or down onto another track, or past the top or bottom track to make a new one. The eye
+  hides a video track and the speaker mutes a sound track (both are then left out of the export);
+  **+ Video track** and **+ Sound track** add one, and × removes one with its clips.
+- **Media.** Import videos, pictures and songs, or drop them on the window. Drag one onto a
+  track, or press + to put it at the playhead on the lowest track that's free there; over a
+  video, that makes it an overlay. The first video sets the edit's size and frame rate; other
+  sizes are fitted inside the frame. Pictures start 5 seconds long and can be trimmed to any length.
+- **Inspector.** Set the selected picture's position, size and opacity, or put it in a corner as
+  a picture-in-picture in one click; drag it in the viewer to move it, or drag a corner to resize
+  it. Sound clips have a volume.
 - Split clips with the blade or `Ctrl+B`, and mark a range with `I` and `O`.
 - Delete clips or a range two ways, as in Resolve: `Backspace` leaves a gap, `Delete` (ripple
   delete) closes it up. Click a gap and press either to close it.
@@ -14,11 +26,13 @@ then export it as one MP4.
   (`Ctrl+Alt+L`) separates the sound, so it can be moved, trimmed or deleted on its own. Linked
   clips that drift out of step show by how many frames, in red.
 - Drag a clip's edge to trim it; with the trim tool (`T`) what follows moves along too.
-- The timeline shows the video's pictures and its sound's waveform, zooms from the whole video
-  down to single frames, and snaps to cuts, the playhead and the marks. Undo and redo everything.
-- Playback runs straight across cuts and gaps, so what you hear and see is what you will export.
+- The timeline shows each clip's pictures or waveform, zooms from the whole edit down to
+  single frames, and snaps to cuts, the playhead and the marks. Undo and redo everything.
+- Playback lays the tracks over one another and mixes their sound as it plays, straight across
+  cuts and gaps, so what you hear and see is what you will export.
 - Every cut lands on its exact frame. The video is re-encoded as high-quality H.264 in one
   FFmpeg pass: about 10× faster than real time at 1080p and 2.5× at 4K, re-ordered or not.
+  Overlays, other sizes and frame rates, and the sound mix are done in the same pass.
 - The keyboard shortcuts are listed beside the timeline.
 
 **Song over video**: add part of a song to a video, or turn one image into a
@@ -73,10 +87,14 @@ src/                          the UI
   features/
     registry.ts               the list of tools; add or remove one here
     edit-video/               the timeline editor
-      timeline.ts             the rules for clips: split, delete, move, trim, link (no UI; tested)
-      state.svelte.ts         the edit, the marks, undo and redo, and the timeline's zoom
-      Viewer.svelte           plays the edit: <video>s and <audio>s taking turns at cuts
+      timeline.ts             the rules for clips and tracks: split, delete, move, trim, link,
+                              and what plays when (no UI; tested)
+      state.svelte.ts         the media, the edit, the marks, undo and redo, and the zoom
+      Viewer.svelte           plays the edit: a layer per video track (two <video>s taking
+                              turns at cuts) and two <audio>s per sound track
       Timeline.svelte         the tracks, drawn on a canvas, and the editing tools
+      MediaPanel.svelte       the imported files, to drag onto the tracks
+      InspectorPanel.svelte   position, size, opacity and volume of the selected clips
       EditVideo.svelte        its screen and keyboard shortcuts
     song-over-video/          everything for this tool
       index.ts                its name and icon in the sidebar
@@ -98,7 +116,8 @@ src-tauri/src/                the Rust side
   features/
     edit_video/
       mod.rs                  the export command
-      plan.rs                 the one-pass FFmpeg render of both tracks, with tests
+      plan.rs                 the one-pass FFmpeg render: each track joined up, the pictures
+                              laid over one another and the sound mixed, with tests
       media_tests.rs          checks every kept frame of real exports
     song_over_video/
       mod.rs                  the export command

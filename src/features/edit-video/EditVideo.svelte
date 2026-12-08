@@ -1,12 +1,13 @@
 <script lang="ts">
-  // Edit video: the screen. Layout, file opening and keyboard shortcuts; the rules live in
+  // Edit video: the screen. Layout, importing files and keyboard shortcuts; the rules live in
   // state.svelte.ts and timeline.ts.
-  import { VIDEO_EXTENSIONS, fileGroup, onFileDrop, pickFile } from '$lib/core/files';
+  import { AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, fileGroup, onFileDrop, pickFiles, type Point } from '$lib/core/files';
   import Icon from '$lib/ui/Icon.svelte';
   import type { FeatureProps } from '../types';
   import ExportPanel from './ExportPanel.svelte';
+  import InspectorPanel from './InspectorPanel.svelte';
   import KeysPanel from './KeysPanel.svelte';
-  import SourcePanel from './SourcePanel.svelte';
+  import MediaPanel from './MediaPanel.svelte';
   import Timeline from './Timeline.svelte';
   import Viewer from './Viewer.svelte';
   import { EditVideoState } from './state.svelte';
@@ -18,16 +19,24 @@
   if (import.meta.env.DEV) (window as any).__reevz = { ...(window as any).__reevz, editVideo: s };
 
   let viewer = $state<ReturnType<typeof Viewer>>();
-  let dropping = $state(false);
+  let timeline = $state<ReturnType<typeof Timeline>>();
+  /** Files being dragged over the window: onto a track of the timeline, or anywhere else. */
+  let dropping = $state<'track' | 'pool' | null>(null);
 
-  // Files dropped anywhere on the window, while this screen is showing.
+  // Files dropped on a track go there; anywhere else on the window, into the media pool (and
+  // onto an empty timeline).
   $effect(() => {
     if (!active) return;
     return onFileDrop({
-      hover: (on) => (dropping = on),
-      drop: (paths) => s.open(paths.find((p) => fileGroup(p) === 'video') ?? paths[0]),
+      hover: (on, at) => (dropping = !on ? null : at && spotFor(['x.mp4'], at) ? 'track' : 'pool'),
+      drop: (paths, at) => s.import(paths, at ? spotFor(paths, at) : null),
     });
   });
+
+  /** Where files dropped at window point `at` would go on the timeline, if over it. */
+  function spotFor(paths: string[], at: Point) {
+    return timeline?.spotAt(at.x, at.y, fileGroup(paths[0]) === 'audio' ? 'audio' : 'video') ?? null;
+  }
 
   // Leaving the screen pauses playback.
   $effect(() => {
@@ -35,15 +44,32 @@
   });
 
   async function pick() {
-    const path = await pickFile('Choose a video to edit', [{ name: 'Video', extensions: VIDEO_EXTENSIONS }]);
-    if (path) s.open(path);
+    const paths = await pickFiles('Import videos, pictures and songs', [
+      { name: 'Videos, pictures and songs', extensions: [...VIDEO_EXTENSIONS, ...IMAGE_EXTENSIONS, ...AUDIO_EXTENSIONS] },
+      { name: 'Video', extensions: VIDEO_EXTENSIONS },
+      { name: 'Picture', extensions: IMAGE_EXTENSIONS },
+      { name: 'Sound', extensions: AUDIO_EXTENSIONS },
+    ]);
+    if (paths.length) s.import(paths);
+  }
+
+  /**
+   * Whether the focused field uses key `e` itself: anything typed into a text box, and the arrows
+   * and Home/End on a slider. Other keys still work after using a slider in the inspector.
+   */
+  function ownKey(e: KeyboardEvent) {
+    const target = e.target as HTMLElement | null;
+    if (!target) return false;
+    if (target.isContentEditable || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT') return true;
+    if (target.tagName !== 'INPUT') return false;
+    const type = (target as HTMLInputElement).type;
+    if (type === 'range') return /^(Arrow|Home$|End$|Page)/.test(e.key);
+    return !['checkbox', 'radio', 'button'].includes(type);
   }
 
   /** Keyboard shortcuts, following DaVinci Resolve where it has one. */
   function onkeydown(e: KeyboardEvent) {
-    if (!active || !s.source || !viewer) return;
-    const target = e.target as HTMLElement | null;
-    if (target?.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target?.tagName ?? '')) return;
+    if (!active || !s.hasMedia || !viewer || ownKey(e)) return;
     const v = viewer;
     const ctrl = e.ctrlKey || e.metaKey;
     const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
@@ -135,7 +161,7 @@
 <div class="ev">
   <header class="head">
     <h1>Edit video</h1>
-    <p>Cut out the parts you don't want, then export the rest as one MP4.</p>
+    <p>Cut, layer and mix videos, pictures and songs on tracks, then export one MP4.</p>
   </header>
 
   {#if s.notice}
@@ -151,21 +177,27 @@
   </div>
 
   <aside class="side">
-    <SourcePanel {s} onpick={pick} />
+    <MediaPanel {s} onimport={pick} />
+    <InspectorPanel {s} />
     <ExportPanel {s} onBeforeExport={() => viewer?.stop()} />
     <KeysPanel />
   </aside>
 
   <div class="timeline-area">
-    <Timeline {s} onseek={(t) => viewer?.seek(t)} />
+    <Timeline bind:this={timeline} {s} onseek={(t) => viewer?.seek(t)} />
   </div>
 
   {#if dropping}
-    <div class="drop">
+    <div class="drop {dropping}">
       <div class="drop-box">
-        <Icon name="upload" size={30} />
-        <strong>Drop to edit</strong>
-        <span>A new video replaces the one on the timeline.</span>
+        <Icon name="upload" size={dropping === 'track' ? 18 : 30} />
+        {#if dropping === 'track'}
+          <strong>Drop on a track</strong>
+          <span>It goes where you let go, over what's there.</span>
+        {:else}
+          <strong>{s.clips.length ? 'Drop to add to your media' : 'Drop to start editing'}</strong>
+          <span>{s.clips.length ? 'Then drag it onto a track, or press + to put it at the playhead.' : 'Videos and pictures go one after another; songs go under them.'}</span>
+        {/if}
       </div>
     </div>
   {/if}
@@ -258,6 +290,39 @@
     background: rgb(13 12 18 / 0.78);
     backdrop-filter: blur(3px);
     pointer-events: none;
+  }
+  /* Over the viewer and the panels: into the media pool. */
+  .drop.pool {
+    grid-row: 1 / 3;
+    grid-column: 1 / -1;
+    inset: 0;
+  }
+  /* Over the timeline: the tracks stay in sight, to aim at one. */
+  .drop.track {
+    grid-row: 3;
+    grid-column: 1 / -1;
+    inset: 0;
+    place-items: start center;
+    padding-top: 8px;
+    background: rgb(124 99 245 / 0.06);
+    backdrop-filter: none;
+  }
+  .drop.track .drop-box {
+    grid-auto-flow: column;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 14px;
+    border-radius: 10px;
+    background: rgb(13 12 18 / 0.86);
+  }
+  .drop.track .drop-box :global(.icon) {
+    margin: 0;
+  }
+  .drop.track .drop-box strong {
+    font-size: 14px;
+  }
+  .drop.track .drop-box span {
+    font-size: 12.5px;
   }
   .drop-box {
     display: grid;

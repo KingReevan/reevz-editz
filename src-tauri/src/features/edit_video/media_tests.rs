@@ -68,7 +68,7 @@ fn back_to_back(clips: &[(f64, f64)]) -> Vec<Piece> {
     clips
         .iter()
         .map(|&(start, end)| {
-            let p = Piece { at, start, end };
+            let p = Piece::new(at, start, end);
             at += end - start;
             p
         })
@@ -81,15 +81,32 @@ fn request(source: &PathBuf, out: &PathBuf, clips: &[(f64, f64)]) -> ExportReque
 }
 
 fn tracks(source: &PathBuf, out: &PathBuf, video: Vec<Piece>, audio: Vec<Piece>) -> ExportRequest {
-    ExportRequest { source_path: s(source).into(), output_path: s(out).into(), video, audio }
+    layers(&[source], out, vec![video], vec![audio])
+}
+
+/// Picture tracks (bottom first) and sound tracks of clips from `sources`, in the first video's frame.
+fn layers(sources: &[&PathBuf], out: &PathBuf, video: Vec<Vec<Piece>>, audio: Vec<Vec<Piece>>) -> ExportRequest {
+    ExportRequest {
+        output_path: s(out).into(),
+        sources: sources.iter().map(|p| s(p).to_owned()).collect(),
+        width: 0,
+        height: 0,
+        fps: 0.0,
+        duration: 0.0,
+        video,
+        audio,
+    }
 }
 
 async fn export(req: &ExportRequest) -> (plan::Plan, probe::MediaInfo, f64) {
-    let source = probe::probe(req.source_path.as_ref()).await.unwrap();
+    let mut sources = Vec::new();
+    for path in &req.sources {
+        sources.push(probe::probe(path.as_ref()).await.unwrap());
+    }
     let out = PathBuf::from(&req.output_path);
     let graph_path = out.with_extension("graph.txt");
     let target = plan::Target { write_to: &out, aac_encoder: ffmpeg::aac_encoder().await, graph_path: &graph_path };
-    let plan = plan::build(req, &source, &target).unwrap();
+    let plan = plan::build(req, &sources, &target).unwrap();
     if let Some(graph) = &plan.graph_file {
         std::fs::write(&graph_path, graph).unwrap();
     }
@@ -115,7 +132,7 @@ async fn keeps_exactly_the_frames_on_the_timeline() {
     let req = request(&source, &out, &[(1.5, 2.5), (3.5, 4.0), (9.0, 10.0)]);
     let (plan, info, secs) = export(&req).await;
     println!("cut export: {secs:.2}s");
-    assert_eq!(plan.video.len(), 3);
+    assert_eq!(plan.video[0].len(), 3);
 
     let expected: Vec<u32> = (45..75).chain(105..120).chain(270..300).map(|n| n % 32).collect();
     assert_eq!(frame_numbers(&out).await, expected);
@@ -131,7 +148,7 @@ async fn first_frame_and_touching_clips_are_kept_whole() {
     // Starts on the very first frame; the second clip touches the first, so nothing is lost.
     let req = request(&source, &out, &[(0.0, 0.5), (0.5, 1.0), (2.0, 2.1)]);
     let (plan, _, _) = export(&req).await;
-    assert_eq!(plan.video.len(), 2);
+    assert_eq!(plan.video[0].len(), 2);
     let expected: Vec<u32> = (0..30).chain(60..63).map(|n| n % 32).collect();
     assert_eq!(frame_numbers(&out).await, expected);
 }
@@ -201,7 +218,7 @@ async fn gaps_are_black() {
     let source = counting_video("count_gap.mp4", 4, false).await;
     let out = scratch("count_gap_cut.mp4");
     // Half a second of nothing, then frames 60–74, then nothing until 1.5 s.
-    let video = vec![Piece { at: 0.5, start: 2.0, end: 2.5 }];
+    let video = vec![Piece::new(0.5, 2.0, 2.5)];
     let req = tracks(&source, &out, video, vec![]);
     let (_, info, _) = export(&req).await;
     let frames = brightness(&out).await;
@@ -226,7 +243,7 @@ async fn sound_moved_out_of_step_plays_when_placed() {
     let out = scratch("beep_moved.mp4");
     // The picture as it was; the sound from 1 s on, so the beep comes at 1 s.
     let video = back_to_back(&[(0.0, 3.0)]);
-    let audio = vec![Piece { at: 0.0, start: 1.0, end: 4.0 }];
+    let audio = vec![Piece::new(0.0, 1.0, 4.0)];
     let (_, info, _) = export(&tracks(&source, &out, video, audio)).await;
     assert!((info.duration - 3.0).abs() < 0.05, "duration {}", info.duration);
 
@@ -259,6 +276,133 @@ async fn a_long_jump_cut_edit_keeps_every_frame() {
     assert!(plan.graph_file.is_some());
     let expected: Vec<u32> = (0..150).flat_map(|i| [i * 4, i * 4 + 1]).map(|n| n % 32).collect();
     assert_eq!(frame_numbers(&out).await, expected);
+}
+
+/// A video of one flat colour.
+async fn flat_video(name: &str, color: &str, size: &str, rate: u32, secs: u32) -> PathBuf {
+    let path = scratch(name);
+    let picture = format!("color=c={color}:s={size}:r={rate}:d={secs}");
+    ffmpeg(&["-y", "-f", "lavfi", "-i", &picture, "-c:v", "libx264", "-qp", "0", "-pix_fmt", "yuv420p", s(&path)]).await;
+    path
+}
+
+/// Every frame of `path` as rows of brightness, `width` pixels wide.
+async fn gray_frames(path: &PathBuf, width: usize, height: usize) -> Vec<Vec<u8>> {
+    let tools = ffmpeg::tools().unwrap();
+    let out = ffmpeg::command(&tools.ffmpeg)
+        .args(["-v", "error", "-i", s(path), "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    out.stdout.chunks_exact(width * height).map(<[u8]>::to_vec).collect()
+}
+
+fn clip(source: usize, at: f64, start: f64, end: f64) -> Piece {
+    Piece { source, ..Piece::new(at, start, end) }
+}
+
+#[tokio::test]
+#[ignore = "needs FFmpeg"]
+async fn an_overlay_sits_where_it_was_put() {
+    // Grey underneath; a white square picture over it.
+    let base = flat_video("grey.mp4", "0x404040", "160x90", 30, 2).await;
+    let logo = scratch("white.png");
+    ffmpeg(&["-y", "-f", "lavfi", "-i", "color=c=white:s=32x32:d=1", "-frames:v", "1", s(&logo)]).await;
+    let out = scratch("overlay.mp4");
+    // Half its fitted size (90 → 46 pixels), a quarter of the width right of centre: x 98–143,
+    // y 22–67. Solid from 0.5 s, half see-through from 1 s, gone at 1.5 s.
+    let solid = Piece { scale: 0.5, x: 0.25, ..clip(1, 0.5, 0.0, 0.5) };
+    let faded = Piece { opacity: 0.5, ..solid };
+    let faded = Piece { at: 1.0, ..faded };
+    let req = layers(&[&base, &logo], &out, vec![back_to_back(&[(0.0, 2.0)]), vec![solid, faded]], vec![]);
+    let (plan, info, _) = export(&req).await;
+    assert_eq!(plan.inputs, 3);
+    assert_eq!((info.width, info.height), (160, 90));
+
+    let frames = gray_frames(&out, 160, 90).await;
+    assert_eq!(frames.len(), 60);
+    let at = |f: usize, x: usize, y: usize| i32::from(frames[f][y * 160 + x]);
+    let grey = at(5, 121, 45);
+    assert!((40..100).contains(&grey), "grey underneath: {grey}");
+    for f in [5, 20, 40, 55] {
+        // Beside it and above it, always the grey.
+        assert!((at(f, 40, 45) - grey).abs() < 8, "frame {f} left: {}", at(f, 40, 45));
+        assert!((at(f, 121, 8) - grey).abs() < 8, "frame {f} above: {}", at(f, 121, 8));
+        assert!((at(f, 92, 45) - grey).abs() < 8, "frame {f} just left of it: {}", at(f, 92, 45));
+    }
+    assert!(at(20, 121, 45) > 220, "solid: {}", at(20, 121, 45));
+    assert!(at(20, 101, 25) > 220, "solid near its corner: {}", at(20, 101, 25));
+    let half = at(40, 121, 45);
+    assert!((half - (grey + 235) / 2).abs() < 16, "half see-through: {half} over {grey}");
+    assert!((at(55, 121, 45) - grey).abs() < 8, "gone: {}", at(55, 121, 45));
+}
+
+#[tokio::test]
+#[ignore = "needs FFmpeg"]
+async fn another_shape_and_frame_rate_fit_the_edit() {
+    // A 16:9 grey video at 30 fps sets the frame; then a 4:3 white video at 60 fps.
+    let base = flat_video("grey_wide.mp4", "0x404040", "160x90", 30, 1).await;
+    let square = flat_video("white_43.mp4", "white", "120x90", 60, 2).await;
+    let out = scratch("fitted.mp4");
+    let video = vec![Piece::new(0.0, 0.0, 1.0), clip(1, 1.0, 0.5, 1.5)];
+    let (_, info, _) = export(&layers(&[&base, &square], &out, vec![video], vec![])).await;
+    assert!((info.duration - 2.0).abs() < 0.04, "duration {}", info.duration);
+    let frames = gray_frames(&out, 160, 90).await;
+    // Every frame of the edit, at its rate.
+    assert_eq!(frames.len(), 60);
+    let at = |f: usize, x: usize| frames[f][45 * 160 + x];
+    assert!((40..100).contains(&at(15, 5)), "grey across the frame: {}", at(15, 5));
+    // Fitted to the height in the middle (x 20–139), with black either side.
+    assert!(at(45, 5) < 30 && at(45, 154) < 30, "black bars: {} {}", at(45, 5), at(45, 154));
+    assert!(at(45, 24) > 220 && at(45, 80) > 220, "picture: {} {}", at(45, 24), at(45, 80));
+}
+
+/// The sound of `path`, mono at 48 kHz, -1 to 1.
+async fn samples(path: &PathBuf) -> Vec<f64> {
+    let tools = ffmpeg::tools().unwrap();
+    let out = ffmpeg::command(&tools.ffmpeg)
+        .args(["-v", "error", "-i", s(path), "-vn", "-ac", "1", "-ar", "48000", "-f", "s16le", "-"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    out.stdout.chunks_exact(2).map(|b| f64::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0).collect()
+}
+
+/// How loud `sound` is from `from` to `to` seconds (root mean square).
+fn loudness(sound: &[f64], from: f64, to: f64) -> f64 {
+    let part = &sound[(from * 48_000.0) as usize..(to * 48_000.0) as usize];
+    (part.iter().map(|v| v * v).sum::<f64>() / part.len() as f64).sqrt()
+}
+
+#[tokio::test]
+#[ignore = "needs FFmpeg"]
+async fn sound_tracks_are_heard_together() {
+    let picture = counting_video("count_mix.mp4", 2, false).await;
+    let (high, low) = (scratch("tone_high.wav"), scratch("tone_low.wav"));
+    ffmpeg(&["-y", "-f", "lavfi", "-i", "sine=frequency=1000:duration=2", "-c:a", "pcm_s16le", s(&high)]).await;
+    ffmpeg(&["-y", "-f", "lavfi", "-i", "sine=frequency=300:duration=2", "-c:a", "pcm_s16le", s(&low)]).await;
+    let out = scratch("mixed.mp4");
+    // A1: the high tone from 0.5 s to 1.5 s, then at a quarter of its loudness to 2 s.
+    // A2: the low tone from 1 s to 1.5 s.
+    let a1 = vec![clip(1, 0.5, 0.0, 1.0), Piece { volume: 0.25, ..clip(1, 1.5, 1.0, 1.5) }];
+    let a2 = vec![clip(2, 1.0, 0.0, 0.5)];
+    let req = layers(&[&picture, &high, &low], &out, vec![back_to_back(&[(0.0, 2.0)])], vec![a1, a2]);
+    let (_, info, _) = export(&req).await;
+    assert!(info.has_audio);
+    let sound = samples(&out).await;
+    let silent = loudness(&sound, 0.1, 0.4);
+    let one = loudness(&sound, 0.6, 0.9);
+    let both = loudness(&sound, 1.1, 1.4);
+    let quiet = loudness(&sound, 1.6, 1.9);
+    assert!(silent < 0.003, "silence first: {silent}");
+    assert!(one > 0.05, "one tone: {one}");
+    // Two tones of the same loudness: √2 times louder together.
+    assert!((both / one - 2f64.sqrt()).abs() < 0.15, "both: {both} vs {one}");
+    assert!((quiet / one - 0.25).abs() < 0.05, "a quarter: {quiet} vs {one}");
 }
 
 #[tokio::test]

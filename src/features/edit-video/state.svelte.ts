@@ -1,25 +1,33 @@
 // Everything the Edit video screen knows, and the rules for changing it. Components read and
 // write this; the edit itself is plain data changed by the functions in timeline.ts, and every
-// change can be undone.
+// change to it can be undone.
+//
+// Files are imported into the media pool, then put on the timeline's tracks: pictures (videos
+// and still images) on video tracks, where higher tracks cover lower ones, and sound on sound
+// tracks, which are all heard together. The first video sets the size and frame rate of the edit.
 //
 // Clicking a clip selects it with the clip linked to it (its sound or picture); Alt+click takes
-// just the one. What is selected is what gets deleted, moved, swapped or unlinked.
+// just the one. What is selected is what gets deleted, moved, swapped, unlinked or restyled.
 import { errorMessage } from '$lib/core/errors';
 import { baseName } from '$lib/core/files';
 import { clamp } from '$lib/core/format';
 import {
   audioWaveform,
+  mediaUrl,
   probeMedia,
   videoFilmstrip,
   type Filmstrip,
   type MediaInfo,
   type Waveform,
 } from '$lib/core/media';
+import type { ExportRequest, Piece } from './api';
 import * as tl from './timeline';
-import type { Clip, Gap, Ids, Track } from './timeline';
+import type { Clip, Gap, Ids, Kind, Look, Track } from './timeline';
 
-/** Frame rate assumed when a video doesn't say what it has (as in Rust's plan.rs). */
-const DEFAULT_FPS = 30;
+/** Frame rate and size of an edit that has no video to take them from (as in Rust's plan.rs). */
+const DEFAULT_FORMAT: Format = { width: 1920, height: 1080, fps: 30 };
+/** How long a still picture shows when it's put on the timeline. */
+const STILL_SECONDS = 5;
 /** Space before the timeline's start and after its end, in pixels. */
 export const PAD_START = 14;
 export const PAD_END = 48;
@@ -35,20 +43,57 @@ export interface Notice {
   tone: 'error' | 'info';
 }
 
+/** A file in the media pool. */
+export interface Media {
+  readonly id: number;
+  readonly info: MediaInfo;
+  readonly url: string;
+  /** Pictures along a video, for its clips on the timeline. */
+  readonly filmstrip: Filmstrip | null;
+  readonly wave: Waveform | null;
+  /** A still picture, small, for its clips on the timeline. */
+  readonly still: ImageBitmap | null;
+}
+
+/** The finished video's frame. */
+export interface Format {
+  readonly width: number;
+  readonly height: number;
+  readonly fps: number;
+}
+
+/** One entry per track (V1 or A1 first): true where it's turned off (hidden, or muted). */
+export interface Tracks {
+  readonly video: readonly boolean[];
+  readonly audio: readonly boolean[];
+}
+
 /** What undo brings back. */
 export interface Snapshot {
   clips: Clip[];
   markIn: number | null;
   markOut: number | null;
+  tracks: Tracks;
+}
+
+/** A source frame of clip `clip` shown in place of the playhead's while its edge is dragged. */
+export interface Peek {
+  readonly clip: number;
+  readonly frame: number;
+}
+
+/** Where a file dragged from the media pool would go on the timeline. */
+export interface DropSpot {
+  readonly track: Track;
+  readonly frame: number;
 }
 
 export class EditVideoState {
-  // The video
-  source = $state.raw<MediaInfo | null>(null);
-  /** Name of a file being opened. */
+  // The files
+  media = $state.raw<Media[]>([]);
+  /** Name of a file being read, while importing. */
   loading = $state<string | null>(null);
-  filmstrip = $state.raw<Filmstrip | null>(null);
-  wave = $state.raw<Waveform | null>(null);
+  format = $state.raw<Format>(DEFAULT_FORMAT);
   notice = $state<Notice | null>(null);
 
   // The edit
@@ -56,6 +101,7 @@ export class EditVideoState {
   /** Timeline frames of the In and Out marks. Delete removes from In up to and including Out. */
   markIn = $state<number | null>(null);
   markOut = $state<number | null>(null);
+  tracks = $state.raw<Tracks>({ video: [false], audio: [false] });
   /** Ids of the selected clips. */
   selected = $state.raw<number[]>([]);
   /** A selected gap, which Delete closes. Never at the same time as selected clips. */
@@ -69,8 +115,13 @@ export class EditVideoState {
   /** Seconds into the timeline. On a frame while stopped. */
   playhead = $state(0);
   playing = $state(false);
-  /** A source frame to show instead of the playhead's while a clip's edge is dragged. */
-  peek = $state<number | null>(null);
+  peek = $state.raw<Peek | null>(null);
+
+  // Dragging a file from the media pool
+  /** The file being dragged, once it has moved. */
+  dragging = $state<number | null>(null);
+  /** Where it would land on the timeline (set by the timeline while the pointer is over it). */
+  dropSpot = $state.raw<DropSpot | null>(null);
 
   // View
   /** Width of the visible part of the timeline, in pixels. */
@@ -87,7 +138,9 @@ export class EditVideoState {
   #redo: Snapshot[] = [];
   #nextId = 1;
   #nextLink = 1;
-  #openRequest = 0;
+  #nextMedia = 1;
+  /** The state before a change that's still going on (a slider being dragged). */
+  #adjusting: Snapshot | null = null;
   /** New clip ids and link numbers, for the functions in timeline.ts. */
   readonly ids: Ids = { clip: () => this.#nextId++, link: () => this.#nextLink++ };
   #noticeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -95,13 +148,11 @@ export class EditVideoState {
   // Facts
 
   get fps() {
-    const f = this.source?.fps;
-    return f && f >= 1 && f <= 300 ? f : DEFAULT_FPS;
+    return this.format.fps;
   }
 
-  /** Frames in the original video. */
-  get sourceFrames() {
-    return this.source ? Math.max(1, Math.round(this.source.duration * this.fps)) : 0;
+  get hasMedia() {
+    return this.media.length > 0;
   }
 
   /** Frames on the timeline. */
@@ -119,15 +170,50 @@ export class EditVideoState {
     return clamp(Math.floor(this.playhead * this.fps + 0.001), 0, this.frames);
   }
 
-  /** The source frame the viewer shows while stopped; null over a gap in the picture. */
-  get shownFrame() {
-    return this.peek ?? tl.sourceFrameAt(this.clips, this.playheadFrame);
+  get videoTracks(): Track[] {
+    return this.tracks.video.map((_, i) => tl.trackName('video', i + 1));
   }
 
-  /** Frames of the original video that appear nowhere in the edit. */
-  get cutFrames() {
-    return Math.max(0, this.sourceFrames - tl.framesUsed(this.clips));
+  get audioTracks(): Track[] {
+    return this.tracks.audio.map((_, i) => tl.trackName('audio', i + 1));
   }
+
+  /** Video tracks that show, bottom first. */
+  get shownTracks(): Track[] {
+    return this.videoTracks.filter((t) => !this.isOff(t));
+  }
+
+  /** Sound tracks that are heard. */
+  get heardTracks(): Track[] {
+    return this.audioTracks.filter((t) => !this.isOff(t));
+  }
+
+  /** True when `track` is hidden (pictures) or muted (sound). */
+  isOff(track: Track) {
+    const list = tl.kindOf(track) === 'video' ? this.tracks.video : this.tracks.audio;
+    return list[tl.trackNumber(track) - 1] ?? false;
+  }
+
+  mediaOf(id: number): Media | undefined {
+    return this.media.find((m) => m.id === id);
+  }
+
+  /** True when clip `c` shows a still picture. */
+  isStill(c: Clip) {
+    return this.mediaOf(c.source)?.info.kind === 'image';
+  }
+
+  /** Frames in a file at the edit's rate; endless for a still picture. */
+  lengthOf(m: Media) {
+    if (m.info.kind === 'image') return Infinity;
+    return Math.max(1, Math.round(m.info.duration * this.fps));
+  }
+
+  /** How far each clip's edges can go: all of its file, or any length of a picture. */
+  readonly bounds: tl.Bounds = (c) => {
+    const m = this.mediaOf(c.source);
+    return !m || m.info.kind === 'image' ? [-Infinity, Infinity] : [0, this.lengthOf(m)];
+  };
 
   /** Clips on the timeline, counting a video clip and its sound as one. */
   get clipCount() {
@@ -147,94 +233,220 @@ export class EditVideoState {
   }
 
   get canExport() {
-    return !!this.source && this.clips.length > 0;
+    return this.clips.length > 0;
   }
 
   /** What Link/Unlink would do to the selection, if anything. */
   get linkAction(): 'link' | 'unlink' | null {
     const chosen = this.clips.filter((c) => this.selected.includes(c.id));
     if (chosen.some((c) => tl.partner(this.clips, c))) return 'unlink';
-    return chosen.length === 2 && chosen[0].track !== chosen[1].track ? 'link' : null;
+    return chosen.length === 2 && tl.kindOf(chosen[0].track) !== tl.kindOf(chosen[1].track) ? 'link' : null;
   }
 
-  /** Each track's clips in seconds (where in the video, and where on the timeline), for the export. */
-  get exportTracks() {
+  /** The selected clips on video tracks: what the inspector places. */
+  get selectedPictures(): Clip[] {
+    return this.clips.filter((c) => this.selected.includes(c.id) && tl.kindOf(c.track) === 'video');
+  }
+
+  /** The selected clips on sound tracks. */
+  get selectedSounds(): Clip[] {
+    return this.clips.filter((c) => this.selected.includes(c.id) && tl.kindOf(c.track) === 'audio');
+  }
+
+  /** The export as the Rust side reads it: every track that shows or is heard, in seconds. */
+  exportRequest(outputPath: string): ExportRequest {
+    const video = this.shownTracks.map((t) => tl.onTrack(this.clips, t));
+    const audio = this.heardTracks.map((t) => tl.onTrack(this.clips, t));
+    const used = [...new Set([...video, ...audio].flat().map((c) => c.source))];
     const fps = this.fps;
-    const pieces = (track: Track) =>
-      tl.onTrack(this.clips, track).map((c) => ({ at: c.at / fps, start: c.start / fps, end: c.end / fps }));
-    return { video: pieces('video'), audio: pieces('audio') };
+    const piece = (c: Clip): Piece => {
+      const look = tl.lookOf(c);
+      return {
+        source: used.indexOf(c.source),
+        at: c.at / fps,
+        start: c.start / fps,
+        end: c.end / fps,
+        ...look,
+        volume: tl.volumeOf(c),
+      };
+    };
+    return {
+      outputPath,
+      sources: used.map((id) => this.mediaOf(id)!.info.path),
+      ...this.format,
+      duration: this.duration,
+      video: video.map((list) => list.map(piece)),
+      audio: audio.map((list) => list.map(piece)),
+    };
   }
 
-  // Opening a video
+  // The media pool
 
-  async open(path: string) {
-    const request = ++this.#openRequest;
-    this.loading = baseName(path);
-    this.notice = null;
-    try {
-      const info = await probeMedia(path);
-      if (request !== this.#openRequest) return;
-      if (info.kind !== 'video') {
-        const what = info.kind === 'image' ? 'a picture' : 'only sound';
-        throw new Error(`${info.name} is ${what}. Choose a video to edit.`);
+  /**
+   * Reads files into the media pool. On an empty timeline they go on it too: pictures and videos
+   * one after another, songs under them from the start. With `spot`, they go there instead.
+   */
+  async import(paths: string[], spot: DropSpot | null = null) {
+    const added: Media[] = [];
+    const failed: string[] = [];
+    for (const path of paths) {
+      this.loading = baseName(path);
+      try {
+        const info = await probeMedia(path);
+        const m: Media = { id: this.#nextMedia++, info, url: mediaUrl(info.path), filmstrip: null, wave: null, still: null };
+        this.media = [...this.media, m];
+        added.push(m);
+        this.#loadPictures(m);
+      } catch (e) {
+        failed.push(errorMessage(e));
       }
-      this.#start(info, request);
-    } catch (e) {
-      if (request === this.#openRequest) this.#tell(errorMessage(e), 'error');
-    } finally {
-      if (request === this.#openRequest) this.loading = null;
+    }
+    this.loading = null;
+    if (failed.length) this.#tell(failed.join(' '), 'error');
+    if (!added.length) return;
+
+    const empty = !this.clips.length;
+    const video = added.find((m) => m.info.kind === 'video');
+    if (empty && video) this.format = formatOf(video.info);
+    if (spot) {
+      this.#placeAll(added, spot.track, spot.frame);
+    } else if (empty) {
+      this.#placeAll(added, 'V1', 0);
+      this.playhead = 0;
+      this.fitted = true;
+      this.scroll = 0;
+    } else if (!failed.length) {
+      const [names, it] = added.length === 1 ? [added[0].info.name, 'it'] : [`${added.length} files`, 'them'];
+      this.#tell(`${names} added to Media. Drag ${it} onto the timeline, or press + to put ${it} at the playhead.`, 'info');
     }
   }
 
-  /** A fresh timeline holding the whole video as one clip. */
-  #start(info: MediaInfo, request: number) {
-    this.source = info;
-    this.filmstrip?.image.close();
-    this.filmstrip = null;
-    this.wave = null;
-    this.#nextId = 1;
-    this.#nextLink = 1;
-    const whole = { start: 0, end: this.sourceFrames, at: 0, link: this.#nextLink++ };
-    this.clips = [
-      { id: this.#nextId++, track: 'video', ...whole },
-      ...(info.hasAudio ? [{ id: this.#nextId++, track: 'audio' as const, ...whole }] : []),
-    ];
-    this.markIn = this.markOut = this.peek = null;
-    this.selected = [];
-    this.gap = null;
-    this.#undo = [];
-    this.#redo = [];
-    this.#syncHistory();
-    this.playhead = 0;
-    this.scroll = 0;
-    this.fitted = true;
-    this.tool = 'select';
+  /** Takes file `id` out of the media pool, if no clip uses it. */
+  removeMedia(id: number) {
+    if (this.clips.some((c) => c.source === id)) {
+      return this.#tell("It's on the timeline. Delete its clips first.", 'info');
+    }
+    const m = this.mediaOf(id);
+    m?.filmstrip?.image.close();
+    m?.still?.close();
+    this.media = this.media.filter((x) => x.id !== id);
+  }
 
-    // Pictures and sound for the timeline arrive in the background; editing works without them.
-    videoFilmstrip(info.path, info.duration)
-      .then((strip) => {
-        if (request === this.#openRequest) this.filmstrip = strip;
-        else strip.image.close();
-      })
-      .catch(() => {});
-    if (info.hasAudio) {
-      const bins = clamp(Math.ceil(info.duration * 30), 1600, 20000);
-      audioWaveform(info.path, bins)
-        .then((wave) => {
-          if (request === this.#openRequest) this.wave = wave;
-        })
+  /** Puts file `id` at the playhead, on the lowest tracks that are free there. */
+  addAtPlayhead(id: number) {
+    const m = this.mediaOf(id);
+    if (!m) return;
+    const f = this.playheadFrame;
+    const to = f + this.placedLength(m);
+    const kind: Kind = m.info.kind === 'audio' ? 'audio' : 'video';
+    const n = tl.freeTrack(this.clips, kind, f, to, kind === 'video' ? this.tracks.video.length : this.tracks.audio.length);
+    const sound = m.info.kind === 'video' && m.info.hasAudio ? tl.freeTrack(this.clips, 'audio', f, to, this.tracks.audio.length) : n;
+    const adding = this.#clipsFor(m, f, n, sound);
+    this.#change({ clips: tl.place(this.clips, adding, this.ids) });
+    this.selected = adding.map((c) => c.id);
+  }
+
+  /** Puts file `id` on the timeline at `spot`, covering what is there (a drop from the media pool). */
+  placeMedia(id: number, spot: DropSpot) {
+    const m = this.mediaOf(id);
+    if (!m) return;
+    const adding = this.#placeAll([m], spot.track, spot.frame);
+    this.selected = adding.map((c) => c.id);
+  }
+
+  /** Puts files one after another from `frame`, on track `track` (or the matching one of the other kind). */
+  #placeAll(list: Media[], track: Track, frame: number): Clip[] {
+    const n = tl.trackNumber(track);
+    let clips = this.clips;
+    let at = frame;
+    const adding: Clip[] = [];
+    for (const m of list) {
+      // Songs dropped on an empty timeline go under the pictures, from the start.
+      const songFirst = m.info.kind === 'audio' && !this.clips.length && track === 'V1';
+      const start = songFirst ? 0 : at;
+      const sound = songFirst ? tl.freeTrack(clips, 'audio', 0, this.placedLength(m), 99) : n;
+      const made = this.#clipsFor(m, start, n, sound);
+      clips = tl.place(clips, made, this.ids);
+      adding.push(...made);
+      if (!songFirst) at += this.placedLength(m);
+    }
+    this.#change({ clips });
+    return adding;
+  }
+
+  /** New clips for file `m` from timeline frame `at`: its picture on V`video`, its sound on A`sound`. */
+  #clipsFor(m: Media, at: number, video: number, sound: number): Clip[] {
+    const length = this.placedLength(m);
+    const link = this.#nextLink++;
+    const base = { source: m.id, start: 0, end: length, at, link };
+    const out: Clip[] = [];
+    if (m.info.kind !== 'audio') out.push({ id: this.#nextId++, track: tl.trackName('video', video), ...base });
+    if (m.info.hasAudio) out.push({ id: this.#nextId++, track: tl.trackName('audio', sound), ...base });
+    return out;
+  }
+
+  /** How long a file is when first put on the timeline, in frames. */
+  placedLength(m: Media) {
+    return m.info.kind === 'image' ? Math.round(STILL_SECONDS * this.fps) : this.lengthOf(m);
+  }
+
+  /** Pictures and sound for the timeline arrive in the background; editing works without them. */
+  #loadPictures(m: Media) {
+    const update = (patch: Partial<Media>) => {
+      if (!this.mediaOf(m.id)) return false;
+      this.media = this.media.map((x) => (x.id === m.id ? { ...x, ...patch } : x));
+      return true;
+    };
+    if (m.info.kind === 'video') {
+      videoFilmstrip(m.info.path, m.info.duration)
+        .then((filmstrip) => update({ filmstrip }) || filmstrip.image.close())
         .catch(() => {});
     }
+    if (m.info.kind === 'image') {
+      stillOf(m.url)
+        .then((still) => update({ still }) || still.close())
+        .catch(() => {});
+    }
+    if (m.info.hasAudio) {
+      const bins = clamp(Math.ceil(m.info.duration * 30), 1600, 20000);
+      audioWaveform(m.info.path, bins)
+        .then((wave) => update({ wave }))
+        .catch(() => {});
+    }
+  }
+
+  // Tracks
+
+  addTrack(kind: Kind) {
+    const tracks = { ...this.tracks, [kind]: [...this.tracks[kind], false] };
+    this.#change({ tracks });
+  }
+
+  /** Takes a track away with its clips; the tracks above it move down. The last of a kind stays. */
+  removeTrack(track: Track) {
+    const kind = tl.kindOf(track);
+    if (this.tracks[kind].length <= 1) return;
+    const list = this.tracks[kind].filter((_, i) => i !== tl.trackNumber(track) - 1);
+    this.#change({ clips: tl.dropTrack(this.clips, track), tracks: { ...this.tracks, [kind]: list } });
+  }
+
+  /** Hides or shows a video track; mutes or unmutes a sound track. */
+  toggleTrack(track: Track) {
+    const kind = tl.kindOf(track);
+    const i = tl.trackNumber(track) - 1;
+    const list = this.tracks[kind].map((off, j) => (j === i ? !off : off));
+    this.#change({ tracks: { ...this.tracks, [kind]: list } });
   }
 
   // Undo
 
   snapshot(): Snapshot {
-    return { clips: this.clips, markIn: this.markIn, markOut: this.markOut };
+    return { clips: this.clips, markIn: this.markIn, markOut: this.markOut, tracks: this.tracks };
   }
 
   /** Records `before` as what undo goes back to, if anything changed since. */
   commitFrom(before: Snapshot) {
+    this.tracks = fitTracks(this.tracks, this.clips);
     if (sameSnapshot(before, this.snapshot())) return;
     this.#undo.push(before);
     if (this.#undo.length > HISTORY_LIMIT) this.#undo.shift();
@@ -265,12 +477,15 @@ export class EditVideoState {
   #apply(snapshot: Snapshot) {
     this.#set(snapshot);
     this.#syncHistory();
+    // A tip about the change just undone ("Ctrl+Z brings them back") no longer applies.
+    if (this.notice?.tone === 'info') this.notice = null;
   }
 
-  #set({ clips, markIn, markOut }: Snapshot) {
+  #set({ clips, markIn, markOut, tracks }: Snapshot) {
     this.clips = clips;
     this.markIn = markIn;
     this.markOut = markOut;
+    this.tracks = fitTracks(tracks, clips);
     const ids = new Set(clips.map((c) => c.id));
     if (this.selected.some((id) => !ids.has(id))) this.selected = this.selected.filter((id) => ids.has(id));
     this.gap = null;
@@ -318,13 +533,13 @@ export class EditVideoState {
     const f = this.playheadFrame;
     if (this.selected.length) {
       const ids = this.selected;
-      const main: Track = this.clips.some((c) => ids.includes(c.id) && c.track === 'video') ? 'video' : 'audio';
+      const chosen = this.clips.filter((c) => ids.includes(c.id));
+      const main = (chosen.find((c) => tl.kindOf(c.track) === 'video') ?? chosen[0])?.track;
       // The playhead moves back with what was after it.
       let shift = 0;
       if (ripple) {
-        for (const c of this.clips) {
-          if (!ids.includes(c.id) || c.track !== main) continue;
-          shift += Math.max(0, Math.min(f, tl.clipEnd(c)) - c.at);
+        for (const c of chosen) {
+          if (c.track === main) shift += Math.max(0, Math.min(f, tl.clipEnd(c)) - c.at);
         }
       }
       this.selected = [];
@@ -348,7 +563,7 @@ export class EditVideoState {
     this.#tell('Select a clip or a gap, or mark In and Out (I and O), then delete.', 'info');
   }
 
-  /** Unlinks the selected clips from their partners, or links a selected video clip and sound clip. */
+  /** Unlinks the selected clips from their partners, or links a selected picture clip and sound clip. */
   toggleLink() {
     const action = this.linkAction;
     if (action === 'unlink') {
@@ -356,7 +571,7 @@ export class EditVideoState {
     } else if (action === 'link') {
       this.#change({ clips: tl.link(this.clips, this.selected, this.ids)! });
     } else {
-      this.#tell('Select a clip to unlink its sound, or a video clip and a sound clip to link.', 'info');
+      this.#tell('Select a clip to unlink its sound, or a picture clip and a sound clip to link.', 'info');
     }
   }
 
@@ -372,6 +587,19 @@ export class EditVideoState {
   nudge(frames: number) {
     if (!this.selected.length) return;
     this.#change({ clips: tl.moveOver(this.clips, this.selected, frames, this.ids).clips });
+  }
+
+  /**
+   * Changes where the selected pictures sit, or how loud the selected sound is. While `done` is
+   * false (a slider or the picture being dragged) it shows at once; the change is recorded for
+   * undo once it is done. `ids` picks other clips than the selected ones.
+   */
+  adjust(change: { look?: Partial<Look>; volume?: number }, done = true, ids: number[] = this.selected) {
+    if (!ids.length) return;
+    const before = this.#adjusting ?? this.snapshot();
+    this.clips = tl.restyle(this.clips, ids, change);
+    this.#adjusting = done ? null : before;
+    if (done) this.commitFrom(before);
   }
 
   setMarkIn() {
@@ -525,17 +753,68 @@ export class EditVideoState {
   // Messages
 
   /** Shows a message. Tips go away by themselves; errors stay until dismissed. */
+  tell(text: string, tone: Notice['tone'] = 'info') {
+    this.#tell(text, tone);
+  }
+
   #tell(text: string, tone: Notice['tone']) {
     clearTimeout(this.#noticeTimer);
     this.notice = { text, tone };
-    if (tone === 'info') this.#noticeTimer = setTimeout(() => (this.notice = null), 3500);
+    if (tone === 'info') this.#noticeTimer = setTimeout(() => (this.notice = null), 4500);
   }
+}
+
+/** The frame of an edit made from video `info`: its size (even) and frame rate. */
+function formatOf(info: MediaInfo): Format {
+  const even = (x: number) => Math.max(2, Math.floor(x / 2) * 2);
+  const fps = info.fps && info.fps >= 1 && info.fps <= 300 ? info.fps : DEFAULT_FORMAT.fps;
+  if (info.width < 2 || info.height < 2) return { ...DEFAULT_FORMAT, fps };
+  return { width: even(info.width), height: even(info.height), fps };
+}
+
+/** `tracks`, with enough of each kind for every clip (and at least one). */
+function fitTracks(tracks: Tracks, clips: readonly Clip[]): Tracks {
+  let video = Math.max(1, tracks.video.length);
+  let audio = Math.max(1, tracks.audio.length);
+  for (const c of clips) {
+    if (tl.kindOf(c.track) === 'video') video = Math.max(video, tl.trackNumber(c.track));
+    else audio = Math.max(audio, tl.trackNumber(c.track));
+  }
+  if (video === tracks.video.length && audio === tracks.audio.length) return tracks;
+  const grow = (list: readonly boolean[], n: number) => [...list, ...Array<boolean>(n - list.length).fill(false)];
+  return { video: grow(tracks.video, video), audio: grow(tracks.audio, audio) };
+}
+
+/** A small copy of a still picture, to draw on the timeline. */
+async function stillOf(url: string): Promise<ImageBitmap> {
+  const img = new Image();
+  img.src = url;
+  await img.decode();
+  const height = Math.min(120, img.naturalHeight || 120);
+  return createImageBitmap(img, { resizeHeight: height, resizeQuality: 'medium' });
+}
+
+function sameClip(a: Clip, b: Clip) {
+  const [p, q] = [tl.lookOf(a), tl.lookOf(b)];
+  return (
+    a.id === b.id &&
+    a.track === b.track &&
+    a.source === b.source &&
+    a.start === b.start &&
+    a.end === b.end &&
+    a.at === b.at &&
+    a.link === b.link &&
+    p.x === q.x &&
+    p.y === q.y &&
+    p.scale === q.scale &&
+    p.opacity === q.opacity &&
+    tl.volumeOf(a) === tl.volumeOf(b)
+  );
 }
 
 function sameSnapshot(a: Snapshot, b: Snapshot) {
   if (a.markIn !== b.markIn || a.markOut !== b.markOut || a.clips.length !== b.clips.length) return false;
-  return a.clips.every((c, i) => {
-    const d = b.clips[i];
-    return c.id === d.id && c.start === d.start && c.end === d.end && c.at === d.at && c.link === d.link;
-  });
+  const sameList = (x: readonly boolean[], y: readonly boolean[]) => x.length === y.length && x.every((v, i) => v === y[i]);
+  if (!sameList(a.tracks.video, b.tracks.video) || !sameList(a.tracks.audio, b.tracks.audio)) return false;
+  return a.clips.every((c, i) => sameClip(c, b.clips[i]));
 }

@@ -1,35 +1,49 @@
 <script lang="ts">
-  // The timeline: a time ruler, the picture track (V1) with pictures from the video, and the
-  // sound track (A1). Click the ruler to move the playhead. With the selection tool, click a clip
-  // to select it (with its linked sound or picture; Alt+click for just one), drag it to move it
-  // (hold Ctrl to re-order instead), click a gap to select it, and drag a clip's edge to trim it.
-  // The trim tool's edges ripple; the blade cuts a clip where you click.
+  // The timeline: a time ruler, then the tracks. Video tracks stack upward from V1, as in the
+  // video itself, where each one is drawn over those below it; sound tracks stack downward from
+  // A1, and are all heard together. Each track's header can hide or mute it, or remove it.
   //
-  // The canvas is redrawn only when the edit or the view changes; the playhead and guide lines
+  // Click the ruler to move the playhead. With the selection tool, click a clip to select it
+  // (with its linked sound or picture; Alt+click for just one), drag it to move it, along and
+  // onto other tracks (above the top one makes a new track; hold Ctrl to re-order instead), click
+  // a gap to select it, and drag a clip's edge to trim it. The trim tool's edges ripple; the blade
+  // cuts a clip where you click. Files dragged from the media pool land where they are dropped.
+  //
+  // The canvases are redrawn only when the edit or the view changes; the playhead and guide lines
   // are separate elements, so playing is cheap.
   import { untrack } from 'svelte';
   import { clamp, clock, clockTenths, timecode } from '$lib/core/format';
   import Icon from '$lib/ui/Icon.svelte';
   import * as tl from './timeline';
-  import type { Clip, Edge, Track } from './timeline';
-  import type { EditVideoState, Snapshot } from './state.svelte';
+  import type { Clip, Edge, Kind, Track } from './timeline';
+  import type { DropSpot, EditVideoState, Media, Snapshot } from './state.svelte';
 
   let { s, onseek }: { s: EditVideoState; onseek: (seconds: number) => void } = $props();
 
   // Layout, in CSS pixels.
   const RULER = 24;
-  const VIDEO_Y = RULER + 8;
-  const VIDEO_H = 58;
-  const AUDIO_Y = VIDEO_Y + VIDEO_H + 5;
-  const AUDIO_H = 44;
-  const HEIGHT = AUDIO_Y + AUDIO_H + 8;
-  const LANES: Record<Track, [number, number]> = { video: [VIDEO_Y, VIDEO_H], audio: [AUDIO_Y, AUDIO_H] };
+  const VIDEO_H = 50;
+  const AUDIO_H = 38;
+  const ROW_GAP = 4;
+  /** Room above the top video track and below the bottom sound track: drag a clip there for a new track. */
+  const ZONE = 22;
+  /** Between the video tracks and the sound tracks. */
+  const DIVIDE = 12;
+  /** Width of the track headers. */
+  const HEAD_W = 96;
   /** How close to a clip's edge grabs it. */
   const GRAB = 7;
   /** How close something must be to snap to it. */
   const SNAP = 9;
   /** How far the pointer must travel before pressing a clip becomes dragging it. */
   const DRAG_START = 4;
+
+  interface Row {
+    track: Track;
+    kind: Kind;
+    y: number;
+    h: number;
+  }
 
   type Hover = { x: number; y: number };
   type Drag =
@@ -45,7 +59,7 @@
         release: () => void;
       }
     /** Pressed on a clip: becomes a move once the pointer travels. */
-    | { kind: 'press'; x: number; frame: number; id: number; reselect: (() => void) | null }
+    | { kind: 'press'; x: number; y: number; frame: number; id: number; reselect: (() => void) | null }
     | {
         kind: 'move';
         before: Snapshot;
@@ -53,6 +67,8 @@
         moving: Clip[];
         /** The edit with the moving clips taken out, for re-ordering. */
         rest: Clip[];
+        /** The track of the clip that was grabbed. */
+        track: Track;
         /** Frames from the start of the moving clips to the pointer. */
         grab: number;
         first: number;
@@ -62,8 +78,10 @@
         release: () => void;
       };
 
+  let ruler = $state<HTMLCanvasElement>();
   let canvas = $state<HTMLCanvasElement>();
   let lanes = $state<HTMLDivElement>();
+  let tracksEl = $state<HTMLDivElement>();
   let scroller = $state<HTMLDivElement>();
   let theme = $state(0);
   let hover = $state<Hover | null>(null);
@@ -78,18 +96,50 @@
   let reordering = $state(false);
   /** Where the pointer was last, so pressing or letting go of Ctrl mid-drag updates at once. */
   let lastX = 0;
+  let lastY = 0;
 
   const width = $derived(s.viewWidth);
   const fps = $derived(s.fps);
   const playheadX = $derived(s.xOf(s.playhead));
+
+  /** The track rows, top to bottom: V(n)…V1, then A1…A(n). */
+  const rows = $derived.by(() => {
+    const out: Row[] = [];
+    let y = ZONE;
+    for (let n = s.tracks.video.length; n >= 1; n--) {
+      out.push({ track: tl.trackName('video', n), kind: 'video', y, h: VIDEO_H });
+      y += VIDEO_H + ROW_GAP;
+    }
+    y += DIVIDE - ROW_GAP;
+    for (let n = 1; n <= s.tracks.audio.length; n++) {
+      out.push({ track: tl.trackName('audio', n), kind: 'audio', y, h: AUDIO_H });
+      y += AUDIO_H + ROW_GAP;
+    }
+    return out;
+  });
+  const height = $derived(rows[rows.length - 1].y + rows[rows.length - 1].h + ZONE);
+  /** Middle of the gap between the video tracks and the sound tracks. */
+  const divideY = $derived.by(() => {
+    const a1 = rows.find((r) => r.track === 'A1')!;
+    return a1.y - DIVIDE / 2;
+  });
+
+  /** Where a track's clips are drawn; a track that doesn't exist yet (a drag onto a new one) is drawn in the empty room past the end. */
+  function rowOf(track: Track): Row {
+    const row = rows.find((r) => r.track === track);
+    if (row) return row;
+    const kind = tl.kindOf(track);
+    return kind === 'video' ? { track, kind, y: 3, h: ZONE - 6 } : { track, kind, y: height - ZONE + 3, h: ZONE - 6 };
+  }
+
   const bladeFrame = $derived.by(() => {
-    if (s.tool !== 'blade' || !hover || hover.y < VIDEO_Y || drag) return null;
+    if (s.tool !== 'blade' || !hover || !rowAt(hover.y) || drag) return null;
     return snapFrame(s.frameAt(hover.x), hover.x, targets()).frame;
   });
   const cursor = $derived.by(() => {
     if (drag?.kind === 'move') return 'grabbing';
     if (drag?.kind === 'trim' || (hoverEdge && s.tool !== 'blade')) return 'ew-resize';
-    if (s.tool === 'blade' && hover && hover.y >= VIDEO_Y) return 'crosshair';
+    if (s.tool === 'blade' && hover && rowAt(hover.y)) return 'crosshair';
     return 'default';
   });
 
@@ -102,6 +152,7 @@
   });
 
   // Redraws whenever the edit or the view changes (but not as the playhead moves).
+  $effect(drawRuler);
   $effect(draw);
 
   // Keep the scroll inside the timeline as it gets shorter.
@@ -127,120 +178,92 @@
     });
   });
 
-  // Mouse wheel: scroll along the timeline; with Ctrl (or Alt), zoom around the pointer.
-  // Added by hand because the window must not scroll or zoom too.
+  // Mouse wheel: scroll along the timeline; with Shift, up and down the tracks; with Ctrl (or
+  // Alt), zoom around the pointer. Added by hand because the window must not scroll or zoom too.
+  // Over the track headers the wheel scrolls the tracks as usual.
   $effect(() => {
-    const el = lanes;
-    if (!el) return;
+    const targets: HTMLElement[] = [];
+    if (lanes) targets.push(lanes);
+    if (ruler) targets.push(ruler);
     const onwheel = (e: WheelEvent) => {
       e.preventDefault();
       if (e.ctrlKey || e.altKey) {
-        s.zoomBy(Math.exp(-e.deltaY * 0.0018), e.clientX - el.getBoundingClientRect().left);
+        s.zoomBy(Math.exp(-e.deltaY * 0.0018), e.clientX - lanes!.getBoundingClientRect().left);
+      } else if (e.shiftKey && tracksEl) {
+        tracksEl.scrollTop += e.deltaY || e.deltaX;
       } else {
         s.setScroll(s.scroll + (Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY));
       }
     };
-    el.addEventListener('wheel', onwheel, { passive: false });
-    return () => el.removeEventListener('wheel', onwheel);
+    for (const el of targets) el.addEventListener('wheel', onwheel, { passive: false });
+    return () => {
+      for (const el of targets) el.removeEventListener('wheel', onwheel);
+    };
   });
+
+  // A file dragged from the media pool: show where it would land while the pointer is over the tracks.
+  $effect(() => {
+    const id = s.dragging;
+    if (id === null) return;
+    const m = s.mediaOf(id);
+    const kind: Kind = m?.info.kind === 'audio' ? 'audio' : 'video';
+    const move = (e: PointerEvent) => {
+      const spot = spotAt(e.clientX, e.clientY, kind);
+      if (spot?.track !== s.dropSpot?.track || spot?.frame !== s.dropSpot?.frame) s.dropSpot = spot;
+    };
+    window.addEventListener('pointermove', move);
+    return () => {
+      window.removeEventListener('pointermove', move);
+      s.dropSpot = null;
+    };
+  });
+
+  /**
+   * Where something of `kind` dropped at window point (`clientX`, `clientY`) would go: the track
+   * there (or the matching one of its kind, or a new one past the last), at the frame there.
+   * Null when the point isn't over the tracks.
+   */
+  export function spotAt(clientX: number, clientY: number, kind: Kind): DropSpot | null {
+    if (!canvas || !tracksEl || !s.hasMedia) return null;
+    const view = tracksEl.getBoundingClientRect();
+    const r = canvas.getBoundingClientRect();
+    if (clientX < r.left || clientX > r.right || clientY < view.top || clientY > view.bottom) return null;
+    const x = clientX - r.left;
+    const y = clientY - r.top;
+    const { frame } = snapFrame(frameUnder(x), x, targets());
+    const row = rowAt(y);
+    let n: number;
+    if (row) n = tl.trackNumber(row.track);
+    else if (y < rows[0].y) n = kind === 'video' ? s.tracks.video.length + 1 : 1;
+    else if (y > divideY && kind === 'audio') n = s.tracks.audio.length + 1;
+    else n = 1;
+    const count = kind === 'video' ? s.tracks.video.length : s.tracks.audio.length;
+    return { track: tl.trackName(kind, Math.min(n, count + 1)), frame };
+  }
 
   // Drawing
 
-  function draw() {
-    theme;
-    const c = canvas;
-    if (!c || !width) return;
+  function setup(c: HTMLCanvasElement, h: number) {
     const dpr = window.devicePixelRatio || 1;
-    const [cw, ch] = [Math.round(width * dpr), Math.round(HEIGHT * dpr)];
+    const [cw, ch] = [Math.round(width * dpr), Math.round(h * dpr)];
     if (c.width !== cw || c.height !== ch) {
       c.width = cw;
       c.height = ch;
     }
     const g = c.getContext('2d')!;
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
-    g.clearRect(0, 0, width, HEIGHT);
+    g.clearRect(0, 0, width, h);
     const css = getComputedStyle(c);
     const color = (name: string) => css.getPropertyValue(name).trim();
-    const font = css.getPropertyValue('--font');
-
-    // Track lanes
-    g.fillStyle = color('--surface');
-    g.fillRect(0, VIDEO_Y - 2, width, VIDEO_H + 4);
-    g.fillRect(0, AUDIO_Y - 2, width, AUDIO_H + 4);
-
-    if (!s.source) {
-      g.fillStyle = color('--faint');
-      g.font = `500 13.5px ${font}`;
-      g.textAlign = 'center';
-      g.fillText(s.loading ? `Reading ${s.loading}…` : 'Your video will appear here', width / 2, AUDIO_Y - 4);
-      return;
-    }
-
-    drawRuler(g, color, font);
-    if (!s.clips.length) {
-      g.fillStyle = color('--muted');
-      g.font = `500 13.5px ${font}`;
-      g.textAlign = 'center';
-      g.fillText('Everything has been cut. Press Ctrl+Z to bring it back.', width / 2, AUDIO_Y - 4);
-      return;
-    }
-
-    // A selected gap
-    const gap = s.gap;
-    if (gap) {
-      const [y, h] = LANES[gap.track];
-      const x0 = s.xOf(gap.from / fps);
-      const x1 = s.xOf(gap.to / fps);
-      g.fillStyle = color('--range');
-      g.fillRect(x0, y, x1 - x0, h);
-      g.strokeStyle = color('--select');
-      g.lineWidth = 1.5;
-      g.setLineDash([4, 3]);
-      g.strokeRect(x0 + 0.75, y + 0.75, x1 - x0 - 1.5, h - 1.5);
-      g.setLineDash([]);
-    }
-
-    const selected = new Set(s.selected);
-    for (const clip of s.clips) {
-      const x0 = s.xOf(clip.at / fps);
-      const x1 = s.xOf(tl.clipEnd(clip) / fps);
-      if (x1 < -2 || x0 > width + 2) continue;
-      const isSelected = selected.has(clip.id);
-      if (clip.track === 'video') drawVideoClip(g, color, font, clip, x0, x1, isSelected);
-      else drawAudioClip(g, color, clip, x0, x1, isSelected);
-      const offset = tl.syncOffset(s.clips, clip);
-      if (offset) drawOffset(g, color, font, offset, x0, x1, LANES[clip.track][0]);
-    }
-
-    // The marked range, over the clips
-    const range = s.markedRange;
-    if (range) {
-      const x0 = s.xOf(range[0] / fps);
-      const x1 = s.xOf(range[1] / fps);
-      g.fillStyle = color('--range');
-      g.fillRect(x0, VIDEO_Y - 2, x1 - x0, AUDIO_Y + AUDIO_H + 2 - VIDEO_Y);
-      g.fillStyle = color('--accent');
-      g.globalAlpha = 0.5;
-      g.fillRect(x0, VIDEO_Y - 2, 1, AUDIO_Y + AUDIO_H + 4 - VIDEO_Y);
-      g.fillRect(x1 - 1, VIDEO_Y - 2, 1, AUDIO_Y + AUDIO_H + 4 - VIDEO_Y);
-      g.globalAlpha = 1;
-    }
-
-    // The edges under the pointer, or being dragged
-    const shown = drag?.kind === 'trim' ? drag.edges : s.tool !== 'blade' && hoverEdge ? [hoverEdge] : [];
-    g.fillStyle = color('--select');
-    for (const edge of shown) {
-      const clip = s.clips.find((c) => c.id === edge.id);
-      if (!clip) continue;
-      const [y, h] = LANES[clip.track];
-      const x = s.xOf((edge.side === 'start' ? clip.at : tl.clipEnd(clip)) / fps);
-      g.beginPath();
-      g.roundRect(edge.side === 'start' ? x : x - 4, y - 1, 4, h + 2, 2);
-      g.fill();
-    }
+    return { g, color, font: css.getPropertyValue('--font') };
   }
 
-  function drawRuler(g: CanvasRenderingContext2D, color: (n: string) => string, font: string) {
+  function drawRuler() {
+    theme;
+    const c = ruler;
+    if (!c || !width) return;
+    const { g, color, font } = setup(c, RULER);
+    if (!s.clips.length) return;
     const pps = s.zoom;
     // Labelled ticks far enough apart to read, from single frames up to hours.
     const steps = [1, 2, 5, 10].map((n) => n / fps).concat([0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600]);
@@ -289,80 +312,191 @@
     }
   }
 
-  function drawVideoClip(
+  function draw() {
+    theme;
+    const c = canvas;
+    if (!c || !width) return;
+    const { g, color, font } = setup(c, height);
+
+    // Track lanes
+    for (const row of rows) {
+      g.fillStyle = color('--surface');
+      g.fillRect(0, row.y - 2, width, row.h + 4);
+    }
+    g.fillStyle = color('--line');
+    g.fillRect(0, Math.round(divideY), width, 1);
+
+    if (!s.clips.length) {
+      g.fillStyle = color('--faint');
+      g.font = `500 13.5px ${font}`;
+      g.textAlign = 'center';
+      const text = s.loading
+        ? `Reading ${s.loading}…`
+        : s.hasMedia
+          ? 'Drag files here from your media, or press + on one to put it at the playhead.'
+          : 'Your videos, pictures and songs will appear here';
+      g.fillText(text, width / 2, divideY + 4);
+    }
+
+    // A selected gap
+    const gap = s.gap;
+    if (gap) {
+      const { y, h } = rowOf(gap.track);
+      const x0 = s.xOf(gap.from / fps);
+      const x1 = s.xOf(gap.to / fps);
+      g.fillStyle = color('--range');
+      g.fillRect(x0, y, x1 - x0, h);
+      g.strokeStyle = color('--select');
+      g.lineWidth = 1.5;
+      g.setLineDash([4, 3]);
+      g.strokeRect(x0 + 0.75, y + 0.75, x1 - x0 - 1.5, h - 1.5);
+      g.setLineDash([]);
+    }
+
+    const selected = new Set(s.selected);
+    for (const clip of s.clips) {
+      const x0 = s.xOf(clip.at / fps);
+      const x1 = s.xOf(tl.clipEnd(clip) / fps);
+      if (x1 < -2 || x0 > width + 2) continue;
+      const row = rowOf(clip.track);
+      const m = s.mediaOf(clip.source);
+      g.globalAlpha = s.isOff(clip.track) ? 0.4 : 1;
+      if (row.kind === 'video') drawPicture(g, color, font, clip, m, row, x0, x1, selected.has(clip.id));
+      else drawSound(g, color, font, clip, m, row, x0, x1, selected.has(clip.id));
+      g.globalAlpha = 1;
+      const offset = tl.syncOffset(s.clips, clip);
+      if (offset && row.h >= 30) drawOffset(g, color, font, offset, x0, x1, row.y);
+    }
+
+    // The marked range, over the clips
+    const range = s.markedRange;
+    if (range) {
+      const x0 = s.xOf(range[0] / fps);
+      const x1 = s.xOf(range[1] / fps);
+      const top = rows[0].y - 2;
+      const bottom = rows[rows.length - 1].y + rows[rows.length - 1].h + 2;
+      g.fillStyle = color('--range');
+      g.fillRect(x0, top, x1 - x0, bottom - top);
+      g.fillStyle = color('--accent');
+      g.globalAlpha = 0.5;
+      g.fillRect(x0, top, 1, bottom - top);
+      g.fillRect(x1 - 1, top, 1, bottom - top);
+      g.globalAlpha = 1;
+    }
+
+    // The edges under the pointer, or being dragged
+    const shown = drag?.kind === 'trim' ? drag.edges : s.tool !== 'blade' && hoverEdge ? [hoverEdge] : [];
+    g.fillStyle = color('--select');
+    for (const edge of shown) {
+      const clip = s.clips.find((c) => c.id === edge.id);
+      if (!clip) continue;
+      const { y, h } = rowOf(clip.track);
+      const x = s.xOf((edge.side === 'start' ? clip.at : tl.clipEnd(clip)) / fps);
+      g.beginPath();
+      g.roundRect(edge.side === 'start' ? x : x - 4, y - 1, 4, h + 2, 2);
+      g.fill();
+    }
+
+    // Where a file dragged from the media pool would land
+    const spot = s.dropSpot;
+    const dropped = s.dragging !== null ? s.mediaOf(s.dragging) : undefined;
+    if (spot && dropped) {
+      const x0 = s.xOf(spot.frame / fps);
+      const x1 = s.xOf((spot.frame + s.placedLength(dropped)) / fps);
+      const n = tl.trackNumber(spot.track);
+      const ghosts: Track[] = [];
+      if (dropped.info.kind !== 'audio') ghosts.push(tl.trackName('video', n));
+      if (dropped.info.hasAudio) ghosts.push(tl.trackName('audio', n));
+      for (const track of ghosts) {
+        const { y, h } = rowOf(track);
+        g.fillStyle = color('--accent');
+        g.globalAlpha = 0.28;
+        g.beginPath();
+        g.roundRect(x0, y, Math.max(2, x1 - x0), h, 5);
+        g.fill();
+        g.globalAlpha = 1;
+        g.strokeStyle = color('--accent');
+        g.lineWidth = 1.5;
+        g.stroke();
+      }
+    }
+  }
+
+  function drawPicture(
     g: CanvasRenderingContext2D,
     color: (n: string) => string,
     font: string,
     clip: Clip,
+    m: Media | undefined,
+    row: Row,
     x0: number,
     x1: number,
     selected: boolean,
   ) {
+    const { y, h } = row;
     const w = x1 - x0;
+    const still = m?.info.kind === 'image';
     g.save();
     g.beginPath();
-    g.roundRect(x0 + 0.5, VIDEO_Y, Math.max(1, w - 1), VIDEO_H, 5);
+    g.roundRect(x0 + 0.5, y, Math.max(1, w - 1), h, 5);
     g.clip();
-    g.fillStyle = color('--clip-video');
-    g.fillRect(x0, VIDEO_Y, w, VIDEO_H);
+    g.fillStyle = color(still ? '--clip-still' : '--clip-video');
+    g.fillRect(x0, y, w, h);
 
-    // Pictures, side by side from the clip's start, each showing the moment at its left edge.
-    const strip = s.filmstrip;
-    if (strip) {
-      const tileW = (VIDEO_H * strip.cellWidth) / strip.cellHeight;
+    const strip = m?.filmstrip;
+    if (strip && h > 20) {
+      // Pictures side by side from the clip's start, each showing the moment at its left edge.
+      const tileW = (h * strip.cellWidth) / strip.cellHeight;
       const first = Math.max(0, Math.floor(-x0 / tileW));
       for (let k = first, x = x0 + k * tileW; x < Math.min(x1, width); k++, x += tileW) {
         const t = clip.start / fps + (x - x0) / s.zoom;
         const cell = clamp(Math.round(t / strip.interval), 0, strip.count - 1);
         const sx = (cell % strip.columns) * strip.cellWidth;
         const sy = Math.floor(cell / strip.columns) * strip.cellHeight;
-        g.drawImage(strip.image, sx, sy, strip.cellWidth, strip.cellHeight, x, VIDEO_Y, tileW, VIDEO_H);
+        g.drawImage(strip.image, sx, sy, strip.cellWidth, strip.cellHeight, x, y, tileW, h);
       }
+    }
+    const image = m?.still;
+    if (image && h > 20) {
+      // The same picture again and again.
+      const tileW = Math.max(8, (h * image.width) / image.height);
+      const first = Math.max(0, Math.floor(-x0 / tileW));
+      for (let k = first, x = x0 + k * tileW; x < Math.min(x1, width); k++, x += tileW) g.drawImage(image, x, y, tileW, h);
     }
 
-    // Its length, kept in view when the clip starts off screen
-    if (w > 44) {
-      const label = clockTenths(tl.clipLength(clip) / fps);
-      g.font = `600 11px ${font}`;
-      const lx = Math.max(x0, 0) + 6;
-      const tw = g.measureText(label).width;
-      if (lx + tw + 6 < x1) {
-        g.fillStyle = 'rgb(10 9 16 / 0.62)';
-        g.beginPath();
-        g.roundRect(lx - 4, VIDEO_Y + 4, tw + 8, 16, 4);
-        g.fill();
-        g.fillStyle = '#f1effa';
-        g.textAlign = 'left';
-        g.fillText(label, lx, VIDEO_Y + 16);
-      }
-    }
+    if (h > 20) label(g, font, clip, m, x0, x1, y + 4);
     g.restore();
-    outline(g, color, x0, x1, VIDEO_Y, VIDEO_H, selected, '--clip-video-line');
+    outline(g, color, x0, x1, y, h, selected, still ? '--clip-still-line' : '--clip-video-line');
   }
 
-  function drawAudioClip(
+  function drawSound(
     g: CanvasRenderingContext2D,
     color: (n: string) => string,
+    font: string,
     clip: Clip,
+    m: Media | undefined,
+    row: Row,
     x0: number,
     x1: number,
     selected: boolean,
   ) {
+    const { y, h } = row;
     const w = x1 - x0;
     g.save();
     g.beginPath();
-    g.roundRect(x0 + 0.5, AUDIO_Y, Math.max(1, w - 1), AUDIO_H, 5);
+    g.roundRect(x0 + 0.5, y, Math.max(1, w - 1), h, 5);
     g.clip();
     g.fillStyle = color('--clip-audio');
-    g.fillRect(x0, AUDIO_Y, w, AUDIO_H);
+    g.fillRect(x0, y, w, h);
 
-    const wave = s.wave;
+    const wave = m?.wave;
     if (wave && wave.peaks.length) {
       const peaks = wave.peaks;
       const n = peaks.length;
       const perSecond = n / wave.duration;
-      const mid = AUDIO_Y + AUDIO_H / 2;
-      const amp = AUDIO_H / 2 - 4;
+      const mid = y + h / 2;
+      // Turned down, it looks it.
+      const amp = (h / 2 - 3) * Math.min(1, tl.volumeOf(clip));
       const step = 2;
       g.fillStyle = color('--clip-audio-wave');
       g.beginPath();
@@ -378,8 +512,30 @@
       }
       g.fill();
     }
+    if (h > 20 && m?.info.kind === 'audio') label(g, font, clip, m, x0, x1, y + 3);
     g.restore();
-    outline(g, color, x0, x1, AUDIO_Y, AUDIO_H, selected, '--clip-audio-line');
+    outline(g, color, x0, x1, y, h, selected, '--clip-audio-line');
+  }
+
+  /** A clip's file name and length, kept in view when the clip starts off screen. */
+  function label(g: CanvasRenderingContext2D, font: string, clip: Clip, m: Media | undefined, x0: number, x1: number, y: number) {
+    const w = x1 - x0;
+    if (w <= 44) return;
+    const length = clockTenths(tl.clipLength(clip) / fps);
+    g.font = `600 11px ${font}`;
+    const lx = Math.max(x0, 0) + 6;
+    const room = Math.min(x1, width) - lx - 10;
+    let text = m ? `${m.info.name} · ${length}` : length;
+    if (g.measureText(text).width > room) text = length;
+    const tw = g.measureText(text).width;
+    if (tw > room) return;
+    g.fillStyle = 'rgb(10 9 16 / 0.62)';
+    g.beginPath();
+    g.roundRect(lx - 4, y, tw + 8, 16, 4);
+    g.fill();
+    g.fillStyle = '#f1effa';
+    g.textAlign = 'left';
+    g.fillText(text, lx, y + 12);
   }
 
   /** How far a linked clip is out of step with its partner, in frames, as Resolve shows it. */
@@ -392,9 +548,9 @@
     x1: number,
     y: number,
   ) {
-    const label = `${offset > 0 ? '+' : '−'}${Math.abs(offset)}`;
+    const text = `${offset > 0 ? '+' : '−'}${Math.abs(offset)}`;
     g.font = `700 10.5px ${font}`;
-    const tw = g.measureText(label).width;
+    const tw = g.measureText(text).width;
     const right = Math.min(x1, width) - 5;
     if (right - tw - 8 < Math.max(x0, 0) + 4) return;
     g.fillStyle = color('--danger');
@@ -403,7 +559,7 @@
     g.fill();
     g.fillStyle = '#fff';
     g.textAlign = 'right';
-    g.fillText(label, right - 4, y + 15);
+    g.fillText(text, right - 4, y + 15);
   }
 
   function outline(
@@ -443,31 +599,41 @@
   function snapFrame(frame: number, x: number, list: number[]): { frame: number; snapped: boolean } {
     if (!s.snapping) return { frame, snapped: false };
     const reachFrames = (SNAP / s.zoom) * fps;
-    const hit = nearest(s.timeAt(x) * fps, list, reachFrames);
+    const hit = tl.nearest(s.timeAt(x) * fps, list, reachFrames);
     return hit === null ? { frame, snapped: false } : { frame: hit, snapped: true };
   }
-
-  const nearest = tl.nearest;
 
   /** The timeline frame under pixel `x`, not kept inside the timeline: a drag can go past its end. */
   function frameUnder(x: number) {
     return Math.max(0, Math.round(s.timeAt(x) * fps));
   }
 
-  function local(e: PointerEvent) {
-    const r = canvas!.getBoundingClientRect();
+  function local(e: PointerEvent, el: HTMLElement) {
+    const r = el.getBoundingClientRect();
     return { x: e.clientX - r.left, y: e.clientY - r.top };
   }
 
-  /** The track at height `y`, or null over the ruler. */
-  function laneAt(y: number): Track | null {
-    if (y < VIDEO_Y - 2) return null;
-    return y < (VIDEO_Y + VIDEO_H + AUDIO_Y) / 2 ? 'video' : 'audio';
+  /** The track row at height `y`, or null between rows and in the empty room. */
+  function rowAt(y: number): Row | null {
+    return rows.find((r) => y >= r.y - ROW_GAP / 2 && y < r.y + r.h + ROW_GAP / 2) ?? null;
+  }
+
+  /**
+   * The track of `kind` nearest height `y`, for a clip dragged there: above the top video track
+   * (or below the bottom sound track) is a new one.
+   */
+  function trackAt(y: number, kind: Kind): Track {
+    const list = rows.filter((r) => r.kind === kind);
+    if (kind === 'video' && y < list[0].y - ROW_GAP) return tl.trackName('video', list.length + 1);
+    const last = list[list.length - 1];
+    if (kind === 'audio' && y > last.y + last.h + ROW_GAP) return tl.trackName('audio', list.length + 1);
+    const middle = (r: Row) => r.y + r.h / 2;
+    return list.reduce((best, r) => (Math.abs(y - middle(r)) < Math.abs(y - middle(best)) ? r : best)).track;
   }
 
   function clipUnder(x: number, y: number): Clip | null {
-    const track = laneAt(y);
-    return track ? tl.clipAt(s.clips, track, s.timeAt(x) * fps) : null;
+    const row = rowAt(y);
+    return row ? tl.clipAt(s.clips, row.track, s.timeAt(x) * fps) : null;
   }
 
   /**
@@ -476,9 +642,9 @@
    * to a gap, either side grabs the edge.
    */
   function edgeAt(x: number, y: number): Edge | null {
-    const track = laneAt(y);
-    if (!track) return null;
-    const list = tl.onTrack(s.clips, track);
+    const row = rowAt(y);
+    if (!row) return null;
+    const list = tl.onTrack(s.clips, row.track);
     let best: Edge | null = null;
     let bestDistance = GRAB + 1;
     const consider = (edge: Edge, d: number) => {
@@ -497,17 +663,24 @@
     return best;
   }
 
+  function onrulerdown(e: PointerEvent) {
+    if (!s.clips.length || e.button !== 0) return;
+    ruler!.setPointerCapture(e.pointerId);
+    drag = { kind: 'scrub' };
+    scrubTo(local(e, ruler!).x);
+  }
+
+  function onrulermove(e: PointerEvent) {
+    if (drag?.kind === 'scrub') scrubTo(local(e, ruler!).x);
+  }
+
   function onpointerdown(e: PointerEvent) {
-    if (!s.source || e.button !== 0) return;
-    const { x, y } = local(e);
+    if (!s.clips.length || e.button !== 0) return;
+    const { x, y } = local(e, canvas!);
     canvas!.setPointerCapture(e.pointerId);
     lastX = x;
+    lastY = y;
 
-    if (y < VIDEO_Y - 2) {
-      drag = { kind: 'scrub' };
-      scrubTo(x);
-      return;
-    }
     if (s.tool === 'blade') {
       const clip = clipUnder(x, y);
       if (clip) s.bladeAt(clip.id, snapFrame(s.frameAt(x), x, targets()).frame, e.altKey);
@@ -525,25 +698,25 @@
       if (mode === 'only' && s.selected.includes(clip.id)) reselect = () => s.select(clip.id, 'only', e.altKey);
       else s.select(clip.id, mode, e.altKey);
       if (s.tool === 'select' && s.selected.includes(clip.id)) {
-        drag = { kind: 'press', x, frame: s.timeAt(x) * fps, id: clip.id, reselect };
+        drag = { kind: 'press', x, y, frame: s.timeAt(x) * fps, id: clip.id, reselect };
       }
       return;
     }
-    const track = laneAt(y);
-    const gap = track ? tl.gapAt(s.clips, track, s.timeAt(x) * fps) : null;
+    const row = rowAt(y);
+    const gap = row ? tl.gapAt(s.clips, row.track, s.timeAt(x) * fps) : null;
     if (gap) s.selectGap(gap);
     else s.clearSelection();
   }
 
   function onpointermove(e: PointerEvent) {
-    if (!s.source) return;
-    const { x, y } = local(e);
+    if (!s.hasMedia) return;
+    const { x, y } = local(e, canvas!);
     lastX = x;
-    if (drag?.kind === 'scrub') return scrubTo(x);
+    lastY = y;
     if (drag?.kind === 'trim') return trimTo(x);
-    if (drag?.kind === 'move') return moveTo(x, e.ctrlKey || e.metaKey);
+    if (drag?.kind === 'move') return moveTo(x, y, e.ctrlKey || e.metaKey);
     if (drag?.kind === 'press') {
-      if (Math.abs(x - drag.x) > DRAG_START) startMove(drag, x, e.ctrlKey || e.metaKey);
+      if (Math.abs(x - drag.x) > DRAG_START || Math.abs(y - drag.y) > DRAG_START) startMove(drag, x, y, e.ctrlKey || e.metaKey);
       return;
     }
     hover = { x, y };
@@ -580,7 +753,7 @@
 
   /** Ctrl switches a move between covering and re-ordering; Escape calls off a drag. */
   function onkey(e: KeyboardEvent) {
-    if (drag?.kind === 'move' && (e.key === 'Control' || e.key === 'Meta')) moveTo(lastX, e.type === 'keydown');
+    if (drag?.kind === 'move' && (e.key === 'Control' || e.key === 'Meta')) moveTo(lastX, lastY, e.type === 'keydown');
     if (e.type === 'keydown' && e.key === 'Escape' && (drag?.kind === 'move' || drag?.kind === 'trim')) {
       e.stopPropagation();
       s.showClips(drag.before.clips);
@@ -633,12 +806,14 @@
     if (drag?.kind !== 'trim') return;
     const { main, edges, before, from, ripple, targets: list } = drag;
     const { frame, snapped } = snapFrame(frameUnder(x), x, list);
-    const result = tl.trim(before.clips, edges, frame - from, ripple, s.sourceFrames);
+    const result = tl.trim(before.clips, edges, frame - from, ripple, s.bounds);
     s.showClips(result.clips);
     const now = result.clips.find((c) => c.id === main.id)!;
     snapLine = snapped && !(ripple && main.side === 'start') ? frame : null;
-    // The viewer shows the frame at the edge: the clip's new first or last frame.
-    s.peek = main.side === 'start' ? now.start : now.end - 1;
+    // The viewer shows the frame at the edge: the clip's new first or last frame (of its
+    // picture, when a sound edge was grabbed with it).
+    const picture = edges.map((e) => result.clips.find((c) => c.id === e.id)!).find((c) => tl.kindOf(c.track) === 'video');
+    s.peek = picture ? { clip: picture.id, frame: main.side === 'start' ? picture.start : picture.end - 1 } : null;
     // How much longer or shorter the clip got, and its length now.
     const was = before.clips.find((c) => c.id === main.id)!;
     const longer = tl.clipLength(now) - tl.clipLength(was);
@@ -647,11 +822,12 @@
 
   // Moving
 
-  function startMove(press: Extract<Drag, { kind: 'press' }>, x: number, reorder: boolean) {
+  function startMove(press: Extract<Drag, { kind: 'press' }>, x: number, y: number, reorder: boolean) {
     const before = s.snapshot();
     const ids = s.selected;
     const moving = before.clips.filter((c) => ids.includes(c.id));
-    if (!moving.length) return;
+    const pressed = moving.find((c) => c.id === press.id);
+    if (!moving.length || !pressed) return;
     const first = Math.min(...moving.map((c) => c.at));
     const tracks = [...new Set(moving.map((c) => c.track))];
     const rest = tl.rippleRemove(before.clips, ids);
@@ -661,6 +837,7 @@
       ids,
       moving,
       rest,
+      track: pressed.track,
       grab: press.frame - first,
       first,
       last: Math.max(...moving.map(tl.clipEnd)),
@@ -668,22 +845,42 @@
       points: tl.insertPoints(rest, tracks),
       release: s.holdZoom(),
     };
-    moveTo(x, reorder);
+    moveTo(x, y, reorder);
+  }
+
+  /**
+   * How many tracks up (or down, for sound: the clips' tracks mirror each other) the pointer at
+   * height `y` takes the dragged clips, kept so every clip stays on a track, or one new one.
+   */
+  function trackSteps(move: Extract<Drag, { kind: 'move' }>, y: number) {
+    const kind = tl.kindOf(move.track);
+    let steps = tl.trackNumber(trackAt(y, kind)) - tl.trackNumber(move.track);
+    let lo = -Infinity;
+    let hi = Infinity;
+    for (const c of move.moving) {
+      const n = tl.trackNumber(c.track);
+      const count = tl.kindOf(c.track) === 'video' ? s.tracks.video.length : s.tracks.audio.length;
+      lo = Math.max(lo, 1 - n);
+      hi = Math.min(hi, count + 1 - n);
+    }
+    steps = lo <= hi ? clamp(steps, lo, hi) : 0;
+    return steps;
   }
 
   /**
    * Puts the dragged clips where the pointer is. Normally they cover what they land on and leave
-   * a gap behind (as in Resolve). With Ctrl they re-order: they go in at the nearest cut, the
-   * clips there move along to make room, and the gap they left closes.
+   * a gap behind (as in Resolve), and go up or down tracks with the pointer. With Ctrl they
+   * re-order: they go in at the nearest cut of their own tracks, the clips there move along to
+   * make room, and the gap they left closes.
    */
-  function moveTo(x: number, reorder: boolean) {
+  function moveTo(x: number, y: number, reorder: boolean) {
     if (drag?.kind !== 'move') return;
-    const { before, ids, moving, rest, grab, first, last, points } = drag;
+    const { before, ids, moving, rest, grab, first, last, points, track } = drag;
     const want = s.timeAt(x) * fps - grab;
     const noteX = clamp(x, 80, width - 80);
     reordering = reorder;
     if (reorder) {
-      const at = nearest(want, points, Infinity) ?? 0;
+      const at = tl.nearest(want, points, Infinity) ?? 0;
       s.showClips(tl.insertAt(rest, moving, at, s.ids));
       snapLine = at;
       note = { x: noteX, text: `Re-order · in at ${timecode(at, fps, true)}` };
@@ -694,8 +891,8 @@
     if (s.snapping) {
       // Snap whichever end of the moving clips is nearer something.
       const reach = (SNAP / s.zoom) * fps;
-      const a = nearest(first + d, drag.targets, reach);
-      const b = nearest(last + d, drag.targets, reach);
+      const a = tl.nearest(first + d, drag.targets, reach);
+      const b = tl.nearest(last + d, drag.targets, reach);
       const da = a === null ? Infinity : a - (first + d);
       const db = b === null ? Infinity : b - (last + d);
       if (a !== null && Math.abs(da) <= Math.abs(db)) {
@@ -706,14 +903,33 @@
         snapLine = b;
       }
     }
-    const result = tl.moveOver(before.clips, ids, d, s.ids);
+    const steps = trackSteps(drag, y);
+    const to = (c: Clip) => tl.trackName(tl.kindOf(c.track), tl.trackNumber(c.track) + steps);
+    const result = tl.moveOver(before.clips, ids, d, s.ids, to);
     s.showClips(result.clips);
-    note = { x: noteX, text: `${signed(result.delta)} · Ctrl to re-order` };
+    const landed = to(moving.find((c) => c.track === track) ?? moving[0]);
+    const count = tl.kindOf(landed) === 'video' ? s.tracks.video.length : s.tracks.audio.length;
+    const where = steps ? ` · ${tl.trackNumber(landed) > count ? `new track ${landed}` : landed}` : '';
+    note = { x: noteX, text: `${signed(result.delta)}${where} · Ctrl to re-order` };
   }
 
   function signed(frames: number) {
     const sign = frames > 0 ? '+' : frames < 0 ? '−' : '±';
     return `${sign}${timecode(Math.abs(frames), fps, true)}`;
+  }
+
+  // Track headers
+
+  function removeTrack(track: Track) {
+    const had = s.clips.some((c) => c.track === track);
+    s.removeTrack(track);
+    if (had) s.tell(`${track} and its clips were removed. Ctrl+Z brings them back.`);
+  }
+
+  function toggleTitle(row: Row) {
+    const off = s.isOff(row.track);
+    if (row.kind === 'video') return off ? `Show ${row.track}` : `Hide ${row.track} in the video`;
+    return off ? `Unmute ${row.track}` : `Mute ${row.track}`;
   }
 
   // Toolbar
@@ -729,9 +945,8 @@
     s.zoomTo(s.fitZoom * Math.pow(s.maxZoom / s.fitZoom, v));
   }
 
-  // How much is cut out shows beside the video, so the toolbar keeps to the clip count.
   const summary = $derived.by(() => {
-    if (!s.source) return '';
+    if (!s.clips.length) return '';
     const n = s.clipCount;
     return `${n} clip${n === 1 ? '' : 's'}`;
   });
@@ -745,7 +960,7 @@
 
 <svelte:window onkeydown={onkey} onkeyup={onkey} />
 
-<section class="timeline" class:disabled={!s.source} aria-label="Timeline">
+<section class="timeline" class:disabled={!s.hasMedia} aria-label="Timeline">
   <div class="toolbar">
     <div class="seg" role="group" aria-label="Tool">
       {#each tools as tool (tool.id)}
@@ -814,33 +1029,65 @@
     </div>
   </div>
 
-  <div class="body">
-    <div class="heads" aria-hidden="true">
-      <div class="head-tc num">{s.source ? timecode(s.playheadFrame, fps, true) : ''}</div>
-      <div class="head" style:top="{VIDEO_Y}px" style:height="{VIDEO_H}px"><Icon name="film" size={13} /> V1</div>
-      <div class="head" style:top="{AUDIO_Y}px" style:height="{AUDIO_H}px">
-        <Icon name="volume" size={13} /> A1
-        {#if s.source && !s.source.hasAudio}<span class="no-sound">No sound</span>{/if}
+  <div class="body" style:--head-w="{HEAD_W}px">
+    <div class="head-tc num">{s.clips.length ? timecode(s.playheadFrame, fps, true) : ''}</div>
+    <canvas
+      class="ruler"
+      bind:this={ruler}
+      style:width="{width}px"
+      style:height="{RULER}px"
+      aria-hidden="true"
+      onpointerdown={onrulerdown}
+      onpointermove={onrulermove}
+      onpointerup={onpointerup}
+      onpointercancel={onpointerup}
+    ></canvas>
+
+    <div class="tracks" bind:this={tracksEl}>
+      <div class="tracks-inner" style:height="{height}px">
+        <div class="heads">
+          <button class="add" style:top="3px" onclick={() => s.addTrack('video')} disabled={!s.hasMedia} title="Add a video track on top">
+            <Icon name="plus" size={12} /> Video track
+          </button>
+          {#each rows as row (row.track)}
+            <div class="head" class:off={s.isOff(row.track)} style:top="{row.y}px" style:height="{row.h}px">
+              <span class="name">{row.track}</span>
+              <button class="tiny" onclick={() => s.toggleTrack(row.track)} title={toggleTitle(row)} aria-label={toggleTitle(row)} aria-pressed={s.isOff(row.track)}>
+                <Icon name={row.kind === 'video' ? (s.isOff(row.track) ? 'eyeOff' : 'eye') : s.isOff(row.track) ? 'mute' : 'volume'} size={13} />
+              </button>
+              {#if (row.kind === 'video' ? s.tracks.video.length : s.tracks.audio.length) > 1}
+                <button class="tiny remove" onclick={() => removeTrack(row.track)} title="Remove {row.track} and its clips" aria-label="Remove {row.track}">
+                  <Icon name="x" size={12} />
+                </button>
+              {/if}
+            </div>
+          {/each}
+          <button class="add" style:top="{height - ZONE + 3}px" onclick={() => s.addTrack('audio')} disabled={!s.hasMedia} title="Add a sound track at the bottom">
+            <Icon name="plus" size={12} /> Sound track
+          </button>
+        </div>
+
+        <div class="lanes" bind:this={lanes} bind:clientWidth={s.viewWidth}>
+          <canvas
+            bind:this={canvas}
+            style:cursor
+            aria-label="Timeline with {summary || 'nothing on it yet'}. Use the toolbar or the keyboard shortcuts to edit."
+            {onpointerdown}
+            {onpointermove}
+            {onpointerup}
+            onpointercancel={onpointerup}
+            {onpointerleave}
+          ></canvas>
+        </div>
       </div>
     </div>
 
-    <div class="lanes" bind:this={lanes} bind:clientWidth={s.viewWidth} style:height="{HEIGHT}px">
-      <canvas
-        bind:this={canvas}
-        style:cursor
-        aria-label="Timeline with {summary || 'no video'}. Use the toolbar or the keyboard shortcuts to edit."
-        {onpointerdown}
-        {onpointermove}
-        {onpointerup}
-        onpointercancel={onpointerup}
-        {onpointerleave}
-      ></canvas>
-
-      {#if s.source && playheadX >= -1 && playheadX <= width + 1}
+    <div class="overlay" style:width="{width}px">
+      {#if s.clips.length && playheadX >= -1 && playheadX <= width + 1}
         <div class="playhead" style:transform="translateX({Math.round(playheadX)}px)"><i></i></div>
       {/if}
       {#if bladeFrame !== null}
-        <div class="guide blade" style:transform="translateX({Math.round(s.xOf(bladeFrame / fps))}px)" style:top="{VIDEO_Y - 4}px"></div>
+        <div class="guide blade" style:transform="translateX({Math.round(s.xOf(bladeFrame / fps))}px)" style:top="{RULER}px"></div>
       {/if}
       {#if snapLine !== null}
         <div class="guide snap" class:insert={drag?.kind === 'move' && reordering} style:transform="translateX({Math.round(s.xOf(snapLine / fps))}px)"></div>
@@ -945,13 +1192,10 @@
   }
 
   .body {
-    display: grid;
-    grid-template-columns: 58px minmax(0, 1fr);
-    margin-top: 6px;
-  }
-  .heads {
     position: relative;
-    border-right: 1px solid var(--line);
+    display: grid;
+    grid-template-columns: var(--head-w) minmax(0, 1fr);
+    margin-top: 6px;
   }
   .head-tc {
     height: 24px;
@@ -959,40 +1203,117 @@
     font-size: 11px;
     font-weight: 700;
     color: var(--head);
+    border-right: 1px solid var(--line);
+  }
+  .ruler {
+    display: block;
+    touch-action: none;
+  }
+  .tracks {
+    grid-column: 1 / -1;
+    max-height: min(300px, 34vh);
+    overflow-x: hidden;
+    overflow-y: auto;
+    scrollbar-width: thin;
+  }
+  .tracks-inner {
+    display: grid;
+    grid-template-columns: var(--head-w) minmax(0, 1fr);
+  }
+  .heads {
+    position: relative;
+    border-right: 1px solid var(--line);
   }
   .head {
     position: absolute;
     left: 0;
-    right: 8px;
+    right: 6px;
     display: flex;
-    flex-direction: column;
-    justify-content: center;
+    align-items: center;
     gap: 2px;
     padding-left: 2px;
     font-size: 12px;
     font-weight: 700;
     color: var(--muted);
   }
-  .head :global(.icon) {
-    color: var(--faint);
+  .head .name {
+    flex: 1;
   }
-  .no-sound {
-    font-size: 10.5px;
-    font-weight: 500;
+  .head.off .name {
     color: var(--faint);
+    text-decoration: line-through;
+  }
+  .tiny {
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--faint);
+    cursor: pointer;
+  }
+  .tiny:hover {
+    background: var(--surface);
+    color: var(--ink);
+  }
+  .head.off .tiny[aria-pressed='true'] {
+    color: var(--danger);
+  }
+  .tiny.remove {
+    opacity: 0;
+  }
+  .head:hover .tiny.remove,
+  .tiny.remove:focus-visible {
+    opacity: 1;
+  }
+  .add {
+    position: absolute;
+    left: 0;
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    height: 16px;
+    padding: 0 6px 0 3px;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--faint);
+    font: inherit;
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .add:hover:not(:disabled) {
+    background: var(--surface);
+    color: var(--ink);
+  }
+  .add:disabled {
+    opacity: 0.5;
+    cursor: default;
   }
 
   .lanes {
     position: relative;
-    overflow: hidden;
+    min-width: 0;
   }
-  canvas {
+  .lanes canvas {
     position: absolute;
     inset: 0;
     width: 100%;
     height: 100%;
     display: block;
     touch-action: none;
+  }
+  .overlay {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: var(--head-w);
+    overflow: hidden;
+    pointer-events: none;
   }
   .playhead {
     position: absolute;
@@ -1001,7 +1322,6 @@
     left: -1px;
     width: 2px;
     background: var(--head);
-    pointer-events: none;
   }
   .playhead i {
     position: absolute;
@@ -1018,7 +1338,6 @@
     bottom: 0;
     left: 0;
     width: 1px;
-    pointer-events: none;
   }
   .guide.blade {
     background: var(--ink);
@@ -1045,11 +1364,10 @@
     font-size: 11px;
     font-weight: 600;
     white-space: nowrap;
-    pointer-events: none;
   }
 
   .scroller {
-    margin-left: 58px;
+    margin-left: var(--head-w, 96px);
     overflow-x: auto;
     overflow-y: hidden;
     height: 12px;

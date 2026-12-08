@@ -2,19 +2,38 @@
 import { startJob, type JobEvent, type RunningJob } from '$lib/core/jobs';
 
 export interface ExportRequest {
-  sourcePath: string;
   outputPath: string;
-  /** Each track's clips, in seconds: where they come from in the video and where they sit on the timeline. */
-  video: Piece[];
-  audio: Piece[];
+  /** The files the edit uses; each clip names its file by its place in this list. */
+  sources: string[];
+  /** The finished video's frame. */
+  width: number;
+  height: number;
+  fps: number;
+  /** Seconds: the length of the timeline. */
+  duration: number;
+  /** Picture tracks, the bottom one (V1) first; each is drawn over those before it. */
+  video: Piece[][];
+  /** Sound tracks, all heard together. */
+  audio: Piece[][];
 }
 
+/** A clip, in seconds. */
 export interface Piece {
+  /** Which of `sources` it comes from. */
+  source: number;
   /** Seconds into the edited video where it starts. */
   at: number;
-  /** Seconds of the original video it shows. */
+  /** Seconds of its file it shows (for a still picture, only `end - start` counts). */
   start: number;
   end: number;
+  /** Where a picture's centre sits, moved from the frame's centre by fractions of its width and height. */
+  x: number;
+  y: number;
+  /** 1 fits the whole picture inside the frame. */
+  scale: number;
+  opacity: number;
+  /** How loud a sound clip is, 0–1. */
+  volume: number;
 }
 
 export interface ExportResult {

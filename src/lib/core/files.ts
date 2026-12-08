@@ -53,6 +53,13 @@ export async function pickFile(title: string, filters: Filter[]): Promise<string
   return typeof picked === 'string' ? picked : null;
 }
 
+/** Lets the user choose several files at once. */
+export async function pickFiles(title: string, filters: Filter[]): Promise<string[]> {
+  const picked = await open({ title, multiple: true, directory: false, filters });
+  if (!picked) return [];
+  return Array.isArray(picked) ? picked : [picked];
+}
+
 export async function pickSavePath(title: string, defaultPath: string, filters: Filter[]): Promise<string | null> {
   // Automated UI checks in development builds can answer the save dialog themselves.
   const w = window as { __reevzSavePath?: string };
@@ -64,10 +71,16 @@ export async function pickSavePath(title: string, defaultPath: string, filters: 
   return (await save({ title, defaultPath, filters })) ?? null;
 }
 
+/** A point in the window, in CSS pixels from its top left. */
+export interface Point {
+  x: number;
+  y: number;
+}
+
 export interface DropHandlers {
-  /** Files are being dragged over the window (true) or left it (false). */
-  hover(active: boolean): void;
-  drop(paths: string[]): void;
+  /** Files are being dragged over the window (true, at `at`) or left it (false). */
+  hover(active: boolean, at?: Point): void;
+  drop(paths: string[], at?: Point): void;
 }
 
 /** Listens for files dropped on the window. Returns a function that stops listening. */
@@ -76,11 +89,13 @@ export function onFileDrop(handlers: DropHandlers): () => void {
   let unlisten: (() => void) | undefined;
   getCurrentWebview()
     .onDragDropEvent(({ payload }) => {
-      if (payload.type === 'enter' || payload.type === 'over') handlers.hover(true);
+      // Tauri gives physical pixels.
+      const at = 'position' in payload ? { x: payload.position.x / devicePixelRatio, y: payload.position.y / devicePixelRatio } : undefined;
+      if (payload.type === 'enter' || payload.type === 'over') handlers.hover(true, at);
       else if (payload.type === 'leave') handlers.hover(false);
       else if (payload.type === 'drop') {
         handlers.hover(false);
-        if (payload.paths.length) handlers.drop(payload.paths);
+        if (payload.paths.length) handlers.drop(payload.paths, at);
       }
     })
     .then((fn) => (stopped ? fn() : (unlisten = fn)))

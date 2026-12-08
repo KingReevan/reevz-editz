@@ -1,24 +1,56 @@
-// The edit as data: clips of the video placed on two tracks, the picture (video) and the sound
-// (audio). Plain functions with no Svelte in them, so they are quick to test (`npm run test:ui`).
+// The edit as data: clips of videos, pictures and songs placed on tracks. Plain functions with no
+// Svelte in them, so they are quick to test (`npm run test:ui`).
 //
-// Everything is counted in whole frames, so a cut always falls between two frames and nothing
-// drifts. There are two clocks:
-// - source frames count from the start of the original video file;
+// Tracks are layers, as in any video editor:
+// - video tracks V1, V2, V3… hold pictures (videos and still images). Each one is drawn over the
+//   ones below it, so a clip on V2 covers V1 wherever it is, and can be made smaller, moved or
+//   faded (its `look`) to show what's under it: an overlay;
+// - sound tracks A1, A2… are all heard together.
+//
+// Everything is counted in whole frames at the edit's frame rate, so a cut always falls between
+// two frames and nothing drifts. There are two clocks:
+// - source frames count from the start of a clip's file (a picture has no time of its own, so
+//   its frames just measure how long it shows);
 // - timeline frames count from the start of the edited video.
 //
 // A clip shows source frames `start` up to `end`, from timeline frame `at`. Clips on one track
 // never overlap, but they can sit in any order, show the same part twice, and have gaps between
-// them (black picture, silence). A video clip and its sound are linked: they share `link`, and are
-// selected, moved, trimmed and split together until they are unlinked.
+// them (nothing on that layer: what's below shows, or black and silence at the bottom). A video
+// clip and its sound are linked: they share `link`, and are selected, moved, trimmed and split
+// together until they are unlinked.
 //
-// Every function returns a new list, sorted video first and then by position (see `tidy`).
+// Every function returns a new list, sorted by track (V1, V2…, then A1, A2…) and then by position
+// (see `tidy`).
 
-export type Track = 'video' | 'audio';
-export const TRACKS: readonly Track[] = ['video', 'audio'];
+export type Kind = 'video' | 'audio';
+/** A track's name: V1, V2… for pictures, A1, A2… for sound. */
+export type Track = string;
+
+export const kindOf = (track: Track): Kind => (track[0] === 'A' ? 'audio' : 'video');
+export const trackNumber = (track: Track) => Number(track.slice(1)) || 1;
+export const trackName = (kind: Kind, n: number): Track => `${kind === 'video' ? 'V' : 'A'}${n}`;
+/** Video tracks first, from the bottom (V1) up, then sound tracks (A1, A2…). */
+const trackRank = (track: Track) => (kindOf(track) === 'video' ? 0 : 100_000) + trackNumber(track);
+
+/** Where a picture sits in the frame. */
+export interface Look {
+  /** Its centre, moved from the frame's centre by fractions of the frame's width and height. */
+  readonly x: number;
+  readonly y: number;
+  /** 1 fits the whole picture inside the frame. */
+  readonly scale: number;
+  /** 0 (invisible) to 1. */
+  readonly opacity: number;
+}
+
+/** Fitted in the middle of the frame, fully showing. */
+export const PLAIN: Look = { x: 0, y: 0, scale: 1, opacity: 1 };
 
 export interface Clip {
   readonly id: number;
   readonly track: Track;
+  /** The file it comes from: its number in the media pool. */
+  readonly source: number;
   /** Its first source frame. */
   readonly start: number;
   /** The source frame just after its last one. */
@@ -27,10 +59,15 @@ export interface Clip {
   readonly at: number;
   /** Clips with the same link belong together (a video clip and its sound). */
   readonly link: number;
+  /** Where a picture sits in the frame: `PLAIN` when not given. */
+  readonly look?: Look;
+  /** How loud a sound clip is, 0–1: 1 when not given. */
+  readonly volume?: number;
 }
 
-/** A stretch that plays without a jump: clips that follow on in the timeline and in the video. */
+/** A stretch that plays without a jump: clips of one file that follow on in the timeline and in the file. */
 export interface Run {
+  readonly source: number;
   /** Source frames, as in `Clip`. */
   readonly start: number;
   readonly end: number;
@@ -58,13 +95,32 @@ export interface Ids {
   link(): number;
 }
 
+/** The first and last source frames a clip may reach: all of a video, any amount of a picture. */
+export type Bounds = (clip: Clip) => readonly [number, number];
+
+/** Where the sound on a sound track is the picture's own on a video track: the same moment of the same file. */
+export interface Carry {
+  readonly video: Track;
+  readonly audio: Track;
+  readonly from: number;
+  readonly to: number;
+}
+
+type Span = [number, number];
+
 export const clipLength = (c: Clip) => c.end - c.start;
 /** The timeline frame just after a clip's last one. */
 export const clipEnd = (c: Clip) => c.at + clipLength(c);
+export const lookOf = (c: Clip): Look => c.look ?? PLAIN;
+export const volumeOf = (c: Clip) => c.volume ?? 1;
 
-/** Sorts clips in place: video first, then by where they start. */
+export function isPlain(look: Look) {
+  return look.x === 0 && look.y === 0 && look.scale === 1 && look.opacity === 1;
+}
+
+/** Sorts clips in place: by track (V1, V2…, A1, A2…), then by where they start. */
 export function tidy(clips: Clip[]): Clip[] {
-  return clips.sort((a, b) => (a.track === b.track ? a.at - b.at : a.track === 'video' ? -1 : 1));
+  return clips.sort((a, b) => (a.track === b.track ? a.at - b.at : trackRank(a.track) - trackRank(b.track)));
 }
 
 /** Length of the timeline, in frames: up to the end of its last clip. */
@@ -78,13 +134,13 @@ export function onTrack(clips: readonly Clip[], track: Track): Clip[] {
   return clips.filter((c) => c.track === track);
 }
 
-/** The clip on `track` showing timeline frame `f`, if any. */
+/** The clip on `track` at timeline frame `f`, if any. */
 export function clipAt(clips: readonly Clip[], track: Track, f: number): Clip | null {
   return clips.find((c) => c.track === track && c.at <= f && f < clipEnd(c)) ?? null;
 }
 
 /** The source frame on `track` at timeline frame `f`; null over a gap. */
-export function sourceFrameAt(clips: readonly Clip[], f: number, track: Track = 'video'): number | null {
+export function sourceFrameAt(clips: readonly Clip[], f: number, track: Track = 'V1'): number | null {
   const c = clipAt(clips, track, f);
   return c ? c.start + (f - c.at) : null;
 }
@@ -109,11 +165,20 @@ export function partner(clips: readonly Clip[], c: Clip): Clip | null {
 
 /**
  * How many frames `c` is out of step with the clip it's linked to: positive when it plays later
- * than it should. 0 when in step or not linked.
+ * than it should. 0 when in step, not linked, or linked to another file.
  */
 export function syncOffset(clips: readonly Clip[], c: Clip): number {
   const p = partner(clips, c);
-  return p ? c.at - c.start - (p.at - p.start) : 0;
+  return p && p.source === c.source ? c.at - c.start - (p.at - p.start) : 0;
+}
+
+/** The lowest track of `kind` (up to `count`) that is empty from timeline frame `from` up to `to`; `count + 1` when none is. */
+export function freeTrack(clips: readonly Clip[], kind: Kind, from: number, to: number, count: number): number {
+  for (let n = 1; n <= count; n++) {
+    const track = trackName(kind, n);
+    if (!clips.some((c) => c.track === track && c.at < to && clipEnd(c) > from)) return n;
+  }
+  return count + 1;
 }
 
 /**
@@ -127,7 +192,7 @@ export function splitAt(clips: readonly Clip[], f: number, ids: readonly number[
   for (const c of clips) {
     if (c.at < f && f < clipEnd(c) && (!ids || ids.includes(c.id))) {
       const at = c.start + (f - c.at);
-      out.push({ ...c, end: at }, { id: make.clip(), track: c.track, start: at, end: c.end, at: f, link: newLink(links, c.link, make) });
+      out.push({ ...c, end: at }, { ...c, id: make.clip(), start: at, at: f, link: newLink(links, c.link, make) });
       cut = true;
     } else {
       out.push(c);
@@ -153,7 +218,7 @@ export function rippleRemove(clips: readonly Clip[], ids: readonly number[]): Cl
 }
 
 /**
- * Removes timeline frames `from` up to (not including) `to` from both tracks. With `ripple`,
+ * Removes timeline frames `from` up to (not including) `to` from every track. With `ripple`,
  * everything after moves back to close the gap; otherwise the gap stays.
  */
 export function removeRange(clips: readonly Clip[], from: number, to: number, ripple: boolean, make: Ids): Clip[] {
@@ -178,21 +243,20 @@ export function gapAt(clips: readonly Clip[], track: Track, f: number): Gap | nu
 }
 
 /**
- * Closes a gap: what comes after it on its track moves back. The other track moves too when it's
- * empty there as well, so a video and its sound stay in step.
+ * Closes a gap: what comes after it on its track moves back. Every other track that is empty
+ * there as well moves too, so pictures, overlays and sound stay in step.
  */
 export function closeGap(clips: readonly Clip[], gap: Gap): Clip[] {
   const len = gap.to - gap.from;
-  const tracks = TRACKS.filter(
-    (t) => t === gap.track || !clips.some((c) => c.track === t && c.at < gap.to && clipEnd(c) > gap.from),
-  );
-  return tidy(clips.map((c) => (tracks.includes(c.track) && c.at >= gap.to ? { ...c, at: c.at - len } : c)));
+  const busy = new Set(clips.filter((c) => c.at < gap.to && clipEnd(c) > gap.from).map((c) => c.track));
+  const moves = (track: Track) => track === gap.track || !busy.has(track);
+  return tidy(clips.map((c) => (moves(c.track) && c.at >= gap.to ? { ...c, at: c.at - len } : c)));
 }
 
 /**
  * Moves clip edges by `delta` frames, all by the same amount (a clip and its sound are trimmed
- * together), as far as every one of them can go. A clip can't reach before the start or past
- * the end of the video, and keeps at least one frame.
+ * together), as far as every one of them can go. A clip can't reach past its file's `bounds`,
+ * and keeps at least one frame.
  * - Normal: a clip's edge moves into empty space or leaves a gap; nothing else moves, and it
  *   can't cover its neighbour.
  * - `ripple`: everything after the clip on its track moves with the change, so no gap opens or
@@ -204,7 +268,7 @@ export function trim(
   grabbed: readonly Edge[],
   delta: number,
   ripple: boolean,
-  sourceLength: number,
+  bounds: Bounds,
 ): { clips: Clip[]; delta: number } {
   let lo = -Infinity;
   let hi = Infinity;
@@ -213,15 +277,17 @@ export function trim(
     const c = clips.find((x) => x.id === edge.id);
     if (!c) continue;
     sides.set(c.id, edge.side);
+    const [first, last] = bounds(c);
     const track = onTrack(clips, c.track);
     const i = track.findIndex((x) => x.id === c.id);
     if (edge.side === 'start') {
-      lo = Math.max(lo, -c.start);
+      lo = Math.max(lo, first - c.start);
       hi = Math.min(hi, clipLength(c) - 1);
-      if (!ripple) lo = Math.max(lo, (i > 0 ? clipEnd(track[i - 1]) : 0) - c.at);
+      // A start can't move before the start of the timeline either.
+      lo = Math.max(lo, ripple ? -Infinity : (i > 0 ? clipEnd(track[i - 1]) : 0) - c.at);
     } else {
       lo = Math.max(lo, 1 - clipLength(c));
-      hi = Math.min(hi, sourceLength - c.end);
+      hi = Math.min(hi, last - c.end);
       if (!ripple && i < track.length - 1) hi = Math.min(hi, track[i + 1].at - clipEnd(c));
     }
   }
@@ -253,20 +319,31 @@ export function trim(
 }
 
 /**
- * Moves clips `ids` along their tracks by `delta` frames (not before the start). Where they land
- * they cover what was there, which is cut away, as in DaVinci Resolve; where they were is left
- * empty. Returns the clips and how far they really moved.
+ * Moves clips `ids` along by `delta` frames (not before the start), and onto other tracks when
+ * `to` says so. Where they land they cover what was there, which is cut away, as in DaVinci
+ * Resolve; where they were is left empty. Returns the clips and how far they really moved.
  */
-export function moveOver(clips: readonly Clip[], ids: readonly number[], delta: number, make: Ids): { clips: Clip[]; delta: number } {
+export function moveOver(
+  clips: readonly Clip[],
+  ids: readonly number[],
+  delta: number,
+  make: Ids,
+  to: (c: Clip) => Track = (c) => c.track,
+): { clips: Clip[]; delta: number } {
   const moving = clips.filter((c) => ids.includes(c.id));
   if (!moving.length) return { clips: clips.slice(), delta: 0 };
   const d = Math.max(Math.round(delta), -Math.min(...moving.map((c) => c.at)));
-  if (d === 0) return { clips: clips.slice(), delta: 0 };
-  const placed = moving.map((c) => ({ ...c, at: c.at + d }));
-  let rest = remove(clips, ids);
+  const placed = moving.map((c) => ({ ...c, at: c.at + d, track: to(c) }));
+  if (d === 0 && placed.every((c, i) => c.track === moving[i].track)) return { clips: clips.slice(), delta: 0 };
+  return { clips: place(remove(clips, ids), placed, make), delta: d };
+}
+
+/** Puts new clips on the timeline where they say, covering (cutting away) whatever is there. */
+export function place(clips: readonly Clip[], adding: readonly Clip[], make: Ids): Clip[] {
+  let rest = clips.slice();
   const links = new Map<number, number>();
-  for (const p of placed) rest = cutOut(rest, p.track, p.at, clipEnd(p), links, make);
-  return { clips: tidy([...rest, ...placed]), delta: d };
+  for (const p of adding) rest = cutOut(rest, p.track, p.at, clipEnd(p), links, make);
+  return tidy([...rest, ...adding]);
 }
 
 /** Empties timeline frames `from` up to `to` of one track, cutting clips that reach into it. */
@@ -281,10 +358,9 @@ function cutOut(clips: readonly Clip[], track: Track, from: number, to: number, 
     if (keepsLeft) out.push({ ...c, end: c.start + (from - c.at) });
     if (clipEnd(c) > to) {
       out.push({
+        ...c,
         id: keepsLeft ? make.clip() : c.id,
-        track,
         start: c.start + (to - c.at),
-        end: c.end,
         at: to,
         link: keepsLeft ? newLink(links, c.link, make) : c.link,
       });
@@ -315,14 +391,14 @@ export function insertPoints(clips: readonly Clip[], tracks: readonly Track[]): 
 }
 
 /**
- * Swaps clips `ids` with the clip before (-1) or after (1) them on the picture track (the sound
- * track if they have no picture): they change places, as in Resolve's swap. Null when there is
- * nothing on that side.
+ * Swaps clips `ids` with the clip before (-1) or after (1) them on their picture track (their
+ * sound track if they have no picture): they change places, as in Resolve's swap. Null when
+ * there is nothing on that side.
  */
 export function swap(clips: readonly Clip[], ids: readonly number[], direction: -1 | 1, make: Ids): Clip[] | null {
   const moving = clips.filter((c) => ids.includes(c.id));
   if (!moving.length) return null;
-  const main: Track = moving.some((c) => c.track === 'video') ? 'video' : 'audio';
+  const main = (moving.find((c) => kindOf(c.track) === 'video') ?? moving[0]).track;
   const block = moving.filter((c) => c.track === main);
   const first = Math.min(...block.map((c) => c.at));
   const last = Math.max(...block.map(clipEnd));
@@ -344,23 +420,56 @@ export function unlink(clips: readonly Clip[], ids: readonly number[], make: Ids
   return clips.map((c) => (ids.includes(c.id) && partner(clips, c) ? { ...c, link: make.link() } : c));
 }
 
-/** Links one video clip and one sound clip (from `ids`) so they go together again. Null for any other choice. */
+/** Links one picture clip and one sound clip (from `ids`) so they go together again. Null for any other choice. */
 export function link(clips: readonly Clip[], ids: readonly number[], make: Ids): Clip[] | null {
   const chosen = clips.filter((c) => ids.includes(c.id));
-  if (chosen.length !== 2 || chosen[0].track === chosen[1].track) return null;
+  if (chosen.length !== 2 || kindOf(chosen[0].track) === kindOf(chosen[1].track)) return null;
   const shared = make.link();
   return clips.map((c) => (ids.includes(c.id) ? { ...c, link: shared } : c));
 }
 
-/** A track's clips joined into the stretches that play without a jump. */
-export function runs(clips: readonly Clip[], track: Track): Run[] {
+/**
+ * Takes a track away: its clips go, and the tracks of its kind above it move down one (V3
+ * becomes V2), so there's never an empty number.
+ */
+export function dropTrack(clips: readonly Clip[], track: Track): Clip[] {
+  const kind = kindOf(track);
+  const n = trackNumber(track);
+  return tidy(
+    clips
+      .filter((c) => c.track !== track)
+      .map((c) => (kindOf(c.track) === kind && trackNumber(c.track) > n ? { ...c, track: trackName(kind, trackNumber(c.track) - 1) } : c)),
+  );
+}
+
+/** Changes the look or loudness of clips `ids`. */
+export function restyle(clips: readonly Clip[], ids: readonly number[], change: { look?: Partial<Look>; volume?: number }): Clip[] {
+  return clips.map((c) => {
+    if (!ids.includes(c.id)) return c;
+    if (change.look && kindOf(c.track) === 'video') {
+      const look = { ...lookOf(c), ...change.look };
+      return isPlain(look) ? withoutLook(c) : { ...c, look };
+    }
+    if (change.volume !== undefined && kindOf(c.track) === 'audio') return { ...c, volume: change.volume };
+    return c;
+  });
+}
+
+function withoutLook(c: Clip): Clip {
+  const { look: _, ...rest } = c;
+  return rest;
+}
+
+/** A track's clips (those `keep` lets through) joined into the stretches that play without a jump. */
+export function runs(clips: readonly Clip[], track: Track, keep: (c: Clip) => boolean = () => true): Run[] {
   const out: Run[] = [];
   for (const c of onTrack(clips, track)) {
+    if (!keep(c)) continue;
     const prev = out[out.length - 1];
-    if (prev && prev.end === c.start && prev.at + (prev.end - prev.start) === c.at) {
+    if (prev && prev.source === c.source && prev.end === c.start && prev.at + (prev.end - prev.start) === c.at) {
       out[out.length - 1] = { ...prev, end: c.end };
     } else {
-      out.push({ start: c.start, end: c.end, at: c.at });
+      out.push({ source: c.source, start: c.start, end: c.end, at: c.at });
     }
   }
   return out;
@@ -372,65 +481,66 @@ export function runIndexAt(list: readonly Run[], f: number): number {
 }
 
 /**
- * Timeline stretches `[from, to)` where the sound is the video's own sound at that moment: in step
- * with the picture, so it can play from the same place.
+ * Where a picture on one of `videoTracks` can play the sound on one of `audioTracks` itself: the
+ * same file, at the same moment. Each picture plays one sound at a time, and each stretch of
+ * sound is played once; lower tracks come first.
  */
-export function inStep(clips: readonly Clip[]): [number, number][] {
-  const video = onTrack(clips, 'video');
-  const spans: [number, number][] = [];
-  for (const a of onTrack(clips, 'audio')) {
-    for (const v of video) {
-      if (a.at - a.start !== v.at - v.start) continue;
-      const from = Math.max(a.at, v.at);
-      const to = Math.min(clipEnd(a), clipEnd(v));
-      if (to > from) spans.push([from, to]);
+export function carries(clips: readonly Clip[], videoTracks: readonly Track[], audioTracks: readonly Track[]): Carry[] {
+  const out: Carry[] = [];
+  const claimed = new Map<Track, Span[]>();
+  for (const a of clips) {
+    if (!audioTracks.includes(a.track)) continue;
+    let left: Span[] = [[a.at, clipEnd(a)]];
+    for (const v of clips) {
+      if (!left.length) break;
+      if (!videoTracks.includes(v.track) || v.source !== a.source || v.at - v.start !== a.at - a.start) continue;
+      const taken = claimed.get(v.track) ?? [];
+      const shared = left.flatMap(([p0, p1]): Span[] => {
+        const from = Math.max(p0, v.at);
+        const to = Math.min(p1, clipEnd(v));
+        return to > from ? [[from, to]] : [];
+      });
+      const free = subtract(shared, taken);
+      for (const [from, to] of free) out.push({ video: v.track, audio: a.track, from, to });
+      claimed.set(v.track, [...taken, ...free]);
+      left = subtract(left, free);
     }
   }
-  spans.sort((x, y) => x[0] - y[0]);
-  const out: [number, number][] = [];
-  for (const s of spans) {
-    const prev = out[out.length - 1];
-    if (prev && s[0] <= prev[1]) prev[1] = Math.max(prev[1], s[1]);
-    else out.push([s[0], s[1]]);
+  out.sort((p, q) => (p.video === q.video ? (p.audio === q.audio ? p.from - q.from : trackRank(p.audio) - trackRank(q.audio)) : trackRank(p.video) - trackRank(q.video)));
+  const merged: Carry[] = [];
+  for (const c of out) {
+    const prev = merged[merged.length - 1];
+    if (prev && prev.video === c.video && prev.audio === c.audio && prev.to === c.from) merged[merged.length - 1] = { ...prev, to: c.to };
+    else merged.push(c);
+  }
+  return merged;
+}
+
+/** The sound on `track` that no picture plays (see `carries`), as runs: it has to play on its own. */
+export function looseSound(clips: readonly Clip[], track: Track, carried: readonly Carry[]): Run[] {
+  const mine = carried.filter((c) => c.audio === track).map((c): Span => [c.from, c.to]);
+  const pieces: Clip[] = [];
+  for (const a of onTrack(clips, track)) {
+    for (const [from, to] of subtract([[a.at, clipEnd(a)]], mine)) {
+      pieces.push({ ...a, start: a.start + (from - a.at), end: a.start + (to - a.at), at: from });
+    }
+  }
+  return runs(pieces, track);
+}
+
+/** The parts of `spans` that none of `cuts` cover. */
+function subtract(spans: readonly Span[], cuts: readonly Span[]): Span[] {
+  let out = spans.slice();
+  for (const [c0, c1] of cuts) {
+    out = out.flatMap(([s0, s1]): Span[] => {
+      if (c1 <= s0 || c0 >= s1) return [[s0, s1]];
+      const parts: Span[] = [];
+      if (c0 > s0) parts.push([s0, c0]);
+      if (c1 < s1) parts.push([c1, s1]);
+      return parts;
+    });
   }
   return out;
-}
-
-/** The sound that is not in step with the picture (see `inStep`), as runs: it has to play on its own. */
-export function looseSound(clips: readonly Clip[]): Run[] {
-  const steps = inStep(clips);
-  const out: Run[] = [];
-  for (const a of onTrack(clips, 'audio')) {
-    let from = a.at;
-    const end = clipEnd(a);
-    for (const [s0, s1] of steps) {
-      if (s1 <= from || s0 >= end) continue;
-      if (s0 > from) out.push(piece(a, from, s0));
-      from = Math.max(from, s1);
-    }
-    if (from < end) out.push(piece(a, from, end));
-  }
-  return runs(
-    out.map((r, i) => ({ id: i, track: 'audio' as const, start: r.start, end: r.end, at: r.at, link: 0 })),
-    'audio',
-  );
-}
-
-function piece(c: Clip, from: number, to: number): Run {
-  return { start: c.start + (from - c.at), end: c.start + (to - c.at), at: from };
-}
-
-/** How many source frames appear somewhere in the edit, on either track. */
-export function framesUsed(clips: readonly Clip[]): number {
-  const spans = clips.map((c) => [c.start, c.end]).sort((a, b) => a[0] - b[0]);
-  let used = 0;
-  let reach = -Infinity;
-  for (const [a, b] of spans) {
-    if (b <= reach) continue;
-    used += b - Math.max(a, reach);
-    reach = b;
-  }
-  return used;
 }
 
 /** The target nearest to `value` if it is within `reach`, otherwise null. */

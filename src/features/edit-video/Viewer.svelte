@@ -1,19 +1,25 @@
 <script lang="ts">
-  // Plays the edit: the clips in their order, black over gaps in the picture, silence over gaps
-  // in the sound.
+  // Plays the edit as it will be exported: every video track is a layer, V1 at the bottom and each
+  // one above drawn over it, with each clip placed in the frame as its look says (moved, scaled,
+  // faded); every sound track is heard at once.
   //
-  // Two video elements take turns. While one plays a stretch of the video, the other waits,
-  // already on the first frame of the next stretch, so a cut plays without a pause to seek. Clips
-  // that follow on in the video play as one stretch, so a split alone never jumps.
+  // Each video track has two video elements that take turns. While one plays a stretch, the
+  // other waits, already loaded and on the first frame of the next stretch (of the same file or
+  // another), so a cut plays without a pause. Clips that follow on in a file play as one stretch,
+  // so a split alone never jumps. Still pictures show in an image element.
   //
-  // Sound in step with the picture (the usual case) plays from the video element itself, so it
-  // can't drift. Sound that isn't (unlinked and moved, or under a gap in the picture) plays from
-  // two audio elements that take turns the same way, kept in step with the picture's clock.
+  // Sound that is a picture's own, in step with it (the usual case), plays from that video
+  // element itself, so it can't drift. Other sound (unlinked and moved, a song, or under a hidden
+  // track) plays from two audio elements per sound track that take turns the same way. The
+  // lowest playing layer is the clock; everything else is kept in step with it.
+  //
+  // With a picture clip selected, a box with corner handles shows where it is: drag it to move
+  // the picture, drag a corner to make it bigger or smaller.
   import { untrack } from 'svelte';
   import { clamp, timecode } from '$lib/core/format';
-  import { mediaUrl } from '$lib/core/media';
   import Icon from '$lib/ui/Icon.svelte';
-  import { inStep, looseSound, runIndexAt, runs as toRuns, type Run } from './timeline';
+  import * as tl from './timeline';
+  import type { Look, Run, Track } from './timeline';
   import type { EditVideoState } from './state.svelte';
 
   let { s, onpick }: { s: EditVideoState; onpick: () => void } = $props();
@@ -21,11 +27,13 @@
   /** A list of runs played by two media elements taking turns. */
   class Lane {
     els = $state<HTMLMediaElement[]>([]);
-    /** Which element is in front (on screen, for the picture). */
+    /** Which element is in front (on screen, for pictures). */
     front = $state(0);
     /** The run playing now, and the one the other element waits at; -1 for none. */
     cur = -1;
     parked = -1;
+    /** The file each element has loaded. */
+    loaded = [-1, -1];
 
     readonly #list: () => Run[];
 
@@ -40,6 +48,22 @@
       return this.els[this.front];
     }
 
+    /** Playing, and its time can be trusted as a clock. */
+    get ready() {
+      const el = this.el;
+      return this.cur >= 0 && !!el && !el.paused && !el.seeking && el.readyState >= 2;
+    }
+
+    /** Loads file `source` into element `i`, unless it has it already. */
+    load(i: number, source: number) {
+      const el = this.els[i];
+      if (!el || this.loaded[i] === source) return;
+      const m = s.mediaOf(source);
+      if (!m) return;
+      this.loaded[i] = source;
+      el.src = m.url;
+    }
+
     /** Timeline seconds, from where the playing element is. */
     time(fps: number) {
       const r = this.runs[this.cur];
@@ -49,127 +73,223 @@
     /** True once the playing run has reached its end (a quarter of a frame early, so no frame after it shows). */
     ended(fps: number) {
       const r = this.runs[this.cur];
-      return this.el.currentTime >= (r.end - 0.25) / fps || this.el.ended;
+      return !r || this.el.currentTime >= (r.end - 0.25) / fps || this.el.ended;
     }
 
-    /** Plays run `i` from timeline frame `f` on the front element; the other waits at the next run. */
-    start(i: number, f: number, fps: number): Promise<void> {
+    /** Gets run `i` ready on the front element at timeline frame `f`; the other waits at the next run. */
+    cue(i: number, f: number, fps: number) {
       const r = this.runs[i];
+      this.load(this.front, r.source);
       const el = this.el;
       const frame = r.start + (f - r.at);
       // Seek only when the frame on screen is not that frame already: a seek costs a moment.
       if (Math.floor(el.currentTime * fps + 0.001) !== frame || el.seeking) el.currentTime = frame / fps + 0.001;
       this.cur = i;
       this.park(i + 1, fps);
-      return el.play();
     }
 
-    /** Puts the hidden element on the first frame of run `i`, ready to take over. */
+    /** Resolves once the front element can play on from where it is, or after `ms` regardless. */
+    whenReady(ms: number): Promise<void> {
+      const el = this.el;
+      const can = () => !el.seeking && el.readyState >= 3;
+      if (can()) return Promise.resolve();
+      return new Promise((done) => {
+        const events = ['canplay', 'seeked', 'error'];
+        const check = () => (can() || el.error) && finish();
+        const finish = () => {
+          clearTimeout(timer);
+          for (const name of events) el.removeEventListener(name, check);
+          done();
+        };
+        const timer = setTimeout(finish, ms);
+        for (const name of events) el.addEventListener(name, check);
+      });
+    }
+
+    /** Puts the hidden element on the first frame of run `i` (loading its file), ready to take over. */
     park(i: number, fps: number) {
-      const back = this.els[1 - this.front];
+      const back = 1 - this.front;
       this.parked = -1;
-      if (!back || i < 0 || i >= this.runs.length) return;
-      back.currentTime = this.runs[i].start / fps + 0.001;
+      if (!this.els[back] || i < 0 || i >= this.runs.length) return;
+      this.load(back, this.runs[i].source);
+      this.els[back].currentTime = this.runs[i].start / fps + 0.001;
       this.parked = i;
     }
 
     /** The hidden element takes over with run `i`; the other one goes to wait at the run after. */
-    handOver(i: number, fps: number, onfail: () => void) {
+    handOver(i: number, fps: number, onfail: (e: unknown) => void) {
       const leaving = this.el;
-      const arriving = this.els[1 - this.front];
-      if (this.parked !== i) arriving.currentTime = this.runs[i].start / fps + 0.001;
+      const back = 1 - this.front;
+      const arriving = this.els[back];
+      if (this.parked !== i) {
+        this.load(back, this.runs[i].source);
+        arriving.currentTime = this.runs[i].start / fps + 0.001;
+      }
       leaving.pause();
-      this.front = 1 - this.front;
+      this.front = back;
       this.cur = i;
       arriving.play().catch(onfail);
       this.park(i + 1, fps);
     }
 
     /** The playing run is over: hand over to the next if it follows straight on, otherwise go quiet. */
-    finish(fps: number, onfail: () => void) {
+    finish(fps: number, onfail: (e: unknown) => void) {
       const r = this.runs[this.cur];
       const next = this.cur + 1;
-      if (next < this.runs.length && this.runs[next].at === r.at + (r.end - r.start)) return this.handOver(next, fps, onfail);
-      this.el.pause();
+      if (r && next < this.runs.length && this.runs[next].at === r.at + (r.end - r.start)) return this.handOver(next, fps, onfail);
+      this.el?.pause();
       this.cur = -1;
     }
 
     /** Starts the waiting run once the clock reaches it. */
-    wake(t: number, fps: number, onfail: () => void) {
+    wake(t: number, fps: number, onfail: (e: unknown) => void) {
       if (this.cur < 0 && this.parked >= 0 && t * fps >= this.runs[this.parked].at - 0.25) this.handOver(this.parked, fps, onfail);
     }
 
     stop() {
       this.cur = -1;
-      for (const el of this.els) el?.pause();
+      for (const el of this.els) {
+        if (!el) continue;
+        el.pause();
+        el.playbackRate = 1;
+      }
     }
   }
 
-  const pictureRuns = $derived(toRuns(s.clips, 'video'));
-  const soundRuns = $derived(looseSound(s.clips));
-  const steps = $derived(inStep(s.clips));
-  const picture = new Lane(() => pictureRuns);
-  const sound = new Lane(() => soundRuns);
+  /** A video track on screen. */
+  class Layer {
+    readonly track: Track;
+    readonly lane: Lane;
+    /** What shows: a video element, a still picture, or nothing (what's below shows through). */
+    mode = $state<'none' | 'video' | 'still'>('none');
+    look = $state.raw<Look>(tl.PLAIN);
+    still = $state('');
 
-  /** False over a gap in the picture: the screen is black. */
-  let showing = $state(true);
-  let broken = $state(false);
+    constructor(track: Track) {
+      this.track = track;
+      this.lane = new Lane(() => pictureRuns.get(track) ?? []);
+    }
+  }
+
+  const carried = $derived(tl.carries(s.clips, s.shownTracks, s.heardTracks));
+  const pictureRuns = $derived(
+    new Map(s.videoTracks.map((t) => [t, s.isOff(t) ? [] : tl.runs(s.clips, t, (c) => s.mediaOf(c.source)?.info.kind === 'video')])),
+  );
+  const soundRuns = $derived(new Map(s.audioTracks.map((t) => [t, s.isOff(t) ? [] : tl.looseSound(s.clips, t, carried)])));
+
+  // One layer per video track and one lane per sound track, kept as tracks come and go.
+  const layerCache = new Map<Track, Layer>();
+  const soundCache = new Map<Track, Lane>();
+  const layers = $derived(s.videoTracks.map((t) => cached(layerCache, t, () => new Layer(t))));
+  const sounds = $derived(s.audioTracks.map((t) => cached(soundCache, t, () => new Lane(() => soundRuns.get(t) ?? []))));
+  /** Every lane, the clock's first choice first: the bottom picture. */
+  const lanes = $derived([...layers.map((l) => l.lane), ...sounds]);
+
+  function cached<T>(cache: Map<Track, T>, track: Track, make: () => T): T {
+    let item = cache.get(track);
+    if (!item) cache.set(track, (item = make()));
+    return item;
+  }
+
+  let stageW = $state(0);
+  let stageH = $state(0);
+  /** The frame, as big as fits the stage. */
+  const box = $derived.by(() => {
+    const { width, height } = s.format;
+    const w = Math.max(0, Math.min(stageW, (stageH * width) / height));
+    return { w, h: (w * height) / width };
+  });
+
   let raf = 0;
-  /** The clock while neither lane plays (over a gap in both): timeline seconds at a moment. */
+  /** The clock while nothing plays (over gaps and stills): timeline seconds at a moment. */
   let clockAt = 0;
   let clockNow = 0;
-  /** A seek asked for while the video was still busy with the last one. */
-  let pendingSeek: number | null = null;
+  /** Counts presses of play, so a start that was stopped while loading doesn't carry on. */
+  let starts = 0;
+  /** Seeks asked for while an element was still busy with the last one. */
+  const pendingSeeks = new Map<HTMLMediaElement, number>();
+  /** Files that can't be played here. */
+  let broken = $state.raw<number[]>([]);
 
-  const url = $derived(s.source ? mediaUrl(s.source.path) : '');
-  const canPlay = $derived(!!s.source && !broken && s.clips.length > 0);
+  const canPlay = $derived(s.clips.length > 0);
 
-  // A new video: stop and start over on the first elements.
-  $effect(() => {
-    url;
-    untrack(() => {
-      halt();
-      picture.front = sound.front = 0;
-      picture.parked = sound.parked = -1;
-      broken = false;
-    });
-  });
-
-  // Stopped: show the frame under the playhead (or the edge being trimmed), or black over a gap.
+  // Stopped: show every layer at the playhead (or the edge being trimmed).
   // Reading the playhead here also re-runs this every frame while playing, which returns at once.
   $effect(() => {
-    const frame = s.shownFrame;
+    const f = s.playheadFrame;
+    s.clips;
+    s.peek;
+    s.tracks;
+    s.media;
+    layers;
+    sounds;
     if (s.playing) return;
-    untrack(() => {
-      showing = frame !== null;
-      if (frame !== null) show(frame);
-    });
+    untrack(() => showFrame(f));
   });
 
-  // The edit changed while playing: carry on from the playhead with the new clips.
+  // The edit changed while playing: carry on from the playhead. Only changes to what plays when;
+  // a new look or loudness is picked up as it plays.
+  const plays = $derived(JSON.stringify([[...pictureRuns], [...soundRuns], carried]));
   $effect(() => {
-    s.clips;
+    plays;
     untrack(() => {
       if (s.playing) restart();
     });
   });
 
-  /** Shows source frame `frame` on the front video. */
-  function show(frame: number) {
-    const v = picture.el;
-    if (!v) return;
-    // The middle of the frame, so rounding can't land on its neighbour.
-    const t = (frame + 0.5) / s.fps;
-    if (v.seeking) pendingSeek = t;
-    else if (Math.abs(v.currentTime - t) > 1e-4) v.currentTime = t;
+  /** Shows every layer at timeline frame `f`, while stopped. */
+  function showFrame(f: number) {
+    const fps = s.fps;
+    const peeked = s.peek ? s.clips.find((c) => c.id === s.peek!.clip) : undefined;
+    for (const layer of layers) {
+      const peek = peeked?.track === layer.track ? peeked : null;
+      const clip = peek ?? (s.isOff(layer.track) ? null : tl.clipAt(s.clips, layer.track, f));
+      const m = clip ? s.mediaOf(clip.source) : undefined;
+      if (!clip || !m) {
+        layer.mode = 'none';
+        continue;
+      }
+      layer.look = tl.lookOf(clip);
+      if (m.info.kind === 'image') {
+        layer.still = m.url;
+        layer.mode = 'still';
+        continue;
+      }
+      const lane = layer.lane;
+      lane.load(lane.front, clip.source);
+      const frame = peek ? s.peek!.frame : clip.start + (f - clip.at);
+      // The middle of the frame, so rounding can't land on its neighbour.
+      if (lane.el) seekTo(lane.el, (frame + 0.5) / fps);
+      layer.mode = 'video';
+    }
+    // Have each sound track's file loaded before play is pressed, so it starts with the rest.
+    for (const lane of sounds) {
+      const i = tl.runIndexAt(lane.runs, f);
+      const r = lane.runs[i >= 0 ? i : lane.runs.findIndex((x) => x.at > f)];
+      if (r) lane.load(lane.front, r.source);
+    }
+  }
+
+  function seekTo(el: HTMLMediaElement, t: number) {
+    if (el.seeking) pendingSeeks.set(el, t);
+    else if (Math.abs(el.currentTime - t) > 1e-4) el.currentTime = t;
   }
 
   function onseeked(e: Event) {
-    const v = e.currentTarget as HTMLVideoElement;
-    if (v !== picture.el || pendingSeek === null || s.playing) return;
-    const t = pendingSeek;
-    pendingSeek = null;
-    v.currentTime = t;
+    const el = e.currentTarget as HTMLMediaElement;
+    const t = pendingSeeks.get(el);
+    if (t === undefined) return;
+    pendingSeeks.delete(el);
+    if (!s.playing) el.currentTime = t;
+  }
+
+  /** An element couldn't load or play its file. */
+  function onerror(lane: Lane, i: number) {
+    const source = lane.loaded[i];
+    if (source < 0 || broken.includes(source)) return;
+    broken = [...broken, source];
+    const name = s.mediaOf(source)?.info.name ?? 'A file';
+    s.tell(`${name} can't be played here, but it will still be in the export.`, 'info');
   }
 
   export async function play() {
@@ -179,28 +299,53 @@
     if (f >= s.frames - 1) f = 0;
     s.playhead = f / fps;
     s.playing = true;
-    clockAt = f / fps;
-    clockNow = performance.now();
-    pendingSeek = null;
-    const starting: Promise<void>[] = [];
-    for (const lane of [picture, sound]) {
-      const i = runIndexAt(lane.runs, f);
-      if (i >= 0 && lane.el) {
-        starting.push(lane.start(i, f, fps));
+    const go = ++starts;
+    pendingSeeks.clear();
+    const cued: Lane[] = [];
+    for (const lane of lanes) {
+      const i = tl.runIndexAt(lane.runs, f);
+      if (i >= 0 && lane.el && !broken.includes(lane.runs[i].source)) {
+        lane.cue(i, f, fps);
+        cued.push(lane);
       } else {
         lane.cur = -1;
         lane.park(lane.runs.findIndex((r) => r.at > f), fps);
       }
     }
-    showing = picture.cur >= 0;
-    mute(f / fps);
-    try {
-      await Promise.all(starting);
-    } catch {
-      if (s.playing) halt();
-      return;
-    }
-    if (s.playing) loop();
+    update(f);
+    // Everything starts once each has its first moment loaded, or a slow one would begin behind
+    // the rest. Pictures go first: a video takes a moment to get moving after play, and a song
+    // started with it would run ahead.
+    await Promise.all(cued.map((lane) => lane.whenReady(600)));
+    if (!s.playing || go !== starts) return;
+    const start = (lane: Lane) => lane.el.play().catch((e) => failed(lane, e));
+    const pictures = cued.filter((lane) => !sounds.includes(lane));
+    const loose = cued.filter((lane) => sounds.includes(lane));
+    await Promise.all(pictures.map(start));
+    if (pictures.length && loose.length) await moving(pictures[0].el, 400);
+    if (!s.playing || go !== starts) return;
+    clockAt = f / fps;
+    clockNow = performance.now();
+    await Promise.all(loose.map(start));
+    if (s.playing && go === starts) loop();
+  }
+
+  /** Resolves once `el`'s time moves on from where it is now, or after `ms` regardless. */
+  function moving(el: HTMLMediaElement, ms: number): Promise<void> {
+    const from = el.currentTime;
+    const until = performance.now() + ms;
+    return new Promise((done) => {
+      const check = () => (el.currentTime !== from || el.paused || performance.now() > until ? done() : requestAnimationFrame(check));
+      check();
+    });
+  }
+
+  /** A lane's element wouldn't play: it goes quiet; the rest plays on. */
+  function failed(lane: Lane, e: unknown) {
+    // A pause before playing got going (a cut, or stopping) isn't a failure.
+    if (e instanceof DOMException && e.name === 'AbortError') return;
+    lane.cur = -1;
+    onerror(lane, lane.front);
   }
 
   /** Stops, leaving the playhead on the frame on screen. */
@@ -241,9 +386,7 @@
   function halt() {
     s.playing = false;
     cancelAnimationFrame(raf);
-    picture.stop();
-    sound.stop();
-    for (const el of sound.els) if (el) el.playbackRate = 1;
+    for (const lane of lanes) lane.stop();
   }
 
   function restart() {
@@ -251,46 +394,70 @@
     play();
   }
 
-  /** The video on screen has the sound only where its sound is in step with the edit's. */
-  function mute(t: number) {
-    const f = t * s.fps;
-    const own = picture.cur >= 0 && steps.some(([a, b]) => f >= a && f < b);
-    picture.els.forEach((el, i) => {
-      const muted = !(own && i === picture.front);
-      if (el && el.muted !== muted) el.muted = muted;
+  /**
+   * While playing: what each layer shows at timeline frame `f`, where, and whether its video
+   * plays its sound; and how loud each sound track is.
+   */
+  function update(f: number) {
+    const frame = Math.floor(f + 0.001);
+    for (const layer of layers) {
+      const lane = layer.lane;
+      const clip = s.isOff(layer.track) ? null : tl.clipAt(s.clips, layer.track, frame);
+      const m = clip ? s.mediaOf(clip.source) : undefined;
+      if (clip && m?.info.kind === 'image') {
+        layer.still = m.url;
+        layer.mode = 'still';
+      } else {
+        layer.mode = clip && lane.cur >= 0 ? 'video' : 'none';
+      }
+      if (clip) layer.look = tl.lookOf(clip);
+
+      const carry = carried.find((c) => c.video === layer.track && c.from <= frame && frame < c.to);
+      const sound = carry && layer.mode === 'video' ? tl.clipAt(s.clips, carry.audio, frame) : null;
+      lane.els.forEach((el, i) => {
+        if (!el) return;
+        const muted = !(sound && i === lane.front);
+        if (el.muted !== muted) el.muted = muted;
+        if (sound && i === lane.front) setVolume(el, tl.volumeOf(sound));
+      });
+    }
+    sounds.forEach((lane, k) => {
+      const clip = tl.clipAt(s.clips, s.audioTracks[k], frame);
+      if (clip && lane.el) setVolume(lane.el, tl.volumeOf(clip));
     });
+  }
+
+  function setVolume(el: HTMLMediaElement, v: number) {
+    const volume = clamp(v, 0, 1);
+    if (Math.abs(el.volume - volume) > 0.001) el.volume = volume;
   }
 
   function loop() {
     cancelAnimationFrame(raf);
-    const fail = () => halt();
     const tick = (now: number) => {
       if (!s.playing) return;
       const fps = s.fps;
-      // The clock: the picture while it plays, else the sound, else the time passed.
-      let t =
-        picture.cur >= 0 ? picture.time(fps) : sound.cur >= 0 ? sound.time(fps) : clockAt + (now - clockNow) / 1000;
-      // Never backwards, as when the clock passes from the picture to sound that started a moment late.
+      // The clock: the lowest layer playing, else any sound playing, else the time passed.
+      const clock = lanes.find((l) => l.ready);
+      let t = clock ? clock.time(fps) : clockAt + (now - clockNow) / 1000;
+      // Never backwards, as when the clock passes to a lane that started a moment late.
       t = Math.max(t, clockAt);
 
-      if (picture.cur >= 0 && picture.ended(fps)) {
-        const r = picture.runs[picture.cur];
-        t = Math.max(t, (r.at + r.end - r.start) / fps);
-        picture.finish(fps, fail);
+      for (const lane of lanes) {
+        const fail = (e: unknown) => failed(lane, e);
+        if (lane.cur >= 0 && lane.ended(fps)) {
+          const r = lane.runs[lane.cur];
+          if (lane === clock && r) t = Math.max(t, (r.at + r.end - r.start) / fps);
+          lane.finish(fps, fail);
+        }
+        lane.wake(t, fps, fail);
+        if (lane !== clock && lane.cur >= 0) keepInStep(lane, t, fps);
       }
-      picture.wake(t, fps, fail);
 
-      if (sound.cur >= 0 && sound.ended(fps)) sound.finish(fps, fail);
-      sound.wake(t, fps, fail);
-      if (sound.cur >= 0 && picture.cur >= 0) keepInStep(t, fps);
-
-      showing = picture.cur >= 0;
-      mute(t);
+      update(t * fps);
       clockAt = t;
       clockNow = now;
-
-      // Nothing playing and nothing waiting: the end.
-      if (picture.cur < 0 && sound.cur < 0 && picture.parked < 0 && sound.parked < 0) {
+      if (t * fps >= s.frames - 0.25) {
         halt();
         s.playhead = s.duration;
         return;
@@ -302,13 +469,14 @@
   }
 
   /**
-   * Sound playing on its own follows the picture's clock. It starts a moment late (an audio
-   * element takes a little while to get going), so it plays a little faster or slower until it
-   * has caught up, or jumps if it's far off.
+   * A lane that isn't the clock follows it. It starts a moment late (an element takes a little
+   * while to get going), so it plays a little faster or slower until it has caught up, or jumps
+   * if it's far off.
    */
-  function keepInStep(t: number, fps: number) {
-    const el = sound.el;
-    const r = sound.runs[sound.cur];
+  function keepInStep(lane: Lane, t: number, fps: number) {
+    const el = lane.el;
+    const r = lane.runs[lane.cur];
+    if (!el || !r || el.seeking || el.readyState < 2) return;
     const drift = el.currentTime - (r.start + (t * fps - r.at)) / fps;
     if (Math.abs(drift) > 0.25) {
       el.currentTime = el.currentTime - drift;
@@ -319,74 +487,162 @@
     if (el.playbackRate !== rate) el.playbackRate = rate;
   }
 
-  const facts = $derived.by(() => {
-    const v = s.source;
-    if (!v) return '';
-    return [v.width && v.height ? `${v.width}×${v.height}` : '', v.fps ? `${Math.round(v.fps * 100) / 100} fps` : '']
-      .filter(Boolean)
-      .join(' · ');
+  function placed(look: Look) {
+    return `translate(${look.x * 100}%, ${look.y * 100}%) scale(${look.scale})`;
+  }
+
+  // Moving and sizing the selected picture
+
+  /** The selected picture under the playhead, and where it is in the frame box (pixels). */
+  const handle = $derived.by(() => {
+    if (s.playing || !box.w) return null;
+    const f = s.playheadFrame;
+    const clip = s.selectedPictures.findLast((c) => !s.isOff(c.track) && c.at <= f && f < tl.clipEnd(c));
+    const m = clip ? s.mediaOf(clip.source) : undefined;
+    if (!clip || !m) return null;
+    const look = tl.lookOf(clip);
+    const { width, height } = s.format;
+    const sw = m.info.width || width;
+    const sh = m.info.height || height;
+    const fit = Math.min(width / sw, height / sh) * look.scale * (box.w / width);
+    const [w, h] = [sw * fit, sh * fit];
+    const cx = box.w / 2 + look.x * box.w;
+    const cy = box.h / 2 + look.y * box.h;
+    return { id: clip.id, look, left: cx - w / 2, top: cy - h / 2, w, h };
   });
+
+  type Grab = { kind: 'move' | 'size'; x: number; y: number; look: Look; id: number; cx: number; cy: number; reach: number };
+  let grab = $state.raw<Grab | null>(null);
+
+  /** Pressing the box moves the picture; pressing a corner resizes it. */
+  function ongrab(e: PointerEvent) {
+    const h = handle;
+    if (!h || e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+    // Stopping the press keeps the focus where it was (often a slider), which would hold the keys.
+    (document.activeElement as HTMLElement | null)?.blur();
+    const kind: Grab['kind'] = (e.target as Element).classList.contains('corner') ? 'size' : 'move';
+    const el = e.currentTarget as HTMLElement;
+    el.setPointerCapture(e.pointerId);
+    const frame = el.parentElement!.getBoundingClientRect();
+    const cx = frame.left + h.left + h.w / 2;
+    const cy = frame.top + h.top + h.h / 2;
+    grab = { kind, x: e.clientX, y: e.clientY, look: h.look, id: h.id, cx, cy, reach: Math.hypot(e.clientX - cx, e.clientY - cy) };
+  }
+
+  function ondrag(e: PointerEvent) {
+    const g = grab;
+    if (!g) return;
+    if (g.kind === 'move') {
+      let x = g.look.x + (e.clientX - g.x) / box.w;
+      let y = g.look.y + (e.clientY - g.y) / box.h;
+      // The middle of the frame holds it, as a guide would.
+      if (Math.abs(x * box.w) < 6) x = 0;
+      if (Math.abs(y * box.h) < 6) y = 0;
+      s.adjust({ look: { x: round(x, 4), y: round(y, 4) } }, false, [g.id]);
+    } else {
+      const reach = Math.hypot(e.clientX - g.cx, e.clientY - g.cy);
+      const scale = clamp((g.look.scale * reach) / Math.max(4, g.reach), 0.05, 10);
+      s.adjust({ look: { scale: Math.abs(scale - 1) < 0.015 ? 1 : round(scale, 3) } }, false, [g.id]);
+    }
+  }
+
+  function ondrop() {
+    if (!grab) return;
+    s.adjust({}, true, [grab.id]);
+    grab = null;
+  }
+
+  const round = (v: number, places: number) => Math.round(v * 10 ** places) / 10 ** places;
+
+  const facts = $derived(s.hasMedia ? `${s.format.width}×${s.format.height} · ${Math.round(s.fps * 100) / 100} fps` : '');
 </script>
 
 <div class="viewer">
-  <div class="stage">
-    {#if url}
-      {#each [0, 1] as i (i)}
-        <!-- svelte-ignore a11y_media_has_caption -->
-        <video
-          bind:this={picture.els[i]}
-          class:front={i === picture.front && showing}
-          src={url}
-          playsinline
-          preload="auto"
-          {onseeked}
-          onerror={() => (broken = true)}
-          onclick={toggle}
-        ></video>
-      {/each}
-      {#if s.source?.hasAudio}
-        {#each [0, 1] as i (i)}
-          <audio bind:this={sound.els[i]} src={url} preload="auto"></audio>
+  <div class="stage" bind:clientWidth={stageW} bind:clientHeight={stageH}>
+    {#if s.hasMedia}
+      <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+      <div class="frame" style:width="{box.w}px" style:height="{box.h}px" onclick={toggle}>
+        {#each layers as layer (layer)}
+          <div class="layer" style:transform={placed(layer.look)} style:opacity={layer.look.opacity}>
+            {#each [0, 1] as i (i)}
+              <!-- svelte-ignore a11y_media_has_caption -->
+              <video
+                bind:this={layer.lane.els[i]}
+                class:front={i === layer.lane.front && layer.mode === 'video'}
+                playsinline
+                preload="auto"
+                muted
+                {onseeked}
+                onerror={() => onerror(layer.lane, i)}
+              ></video>
+            {/each}
+            {#if layer.mode === 'still'}
+              <img src={layer.still} alt="" draggable="false" />
+            {/if}
+          </div>
         {/each}
-      {/if}
-      {#if broken}
-        <div class="overlay">
-          <Icon name="info" size={22} />
-          <p>This video can't be played here, but you can still cut it on the timeline and export it.</p>
-        </div>
-      {/if}
+        {#each sounds as lane (lane)}
+          {#each [0, 1] as i (i)}
+            <audio bind:this={lane.els[i]} preload="auto" {onseeked} onerror={() => onerror(lane, i)}></audio>
+          {/each}
+        {/each}
+
+        {#if handle}
+          <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+          <div
+            class="box"
+            class:moving={grab?.kind === 'move'}
+            style:left="{handle.left}px"
+            style:top="{handle.top}px"
+            style:width="{handle.w}px"
+            style:height="{handle.h}px"
+            onpointerdown={ongrab}
+            onpointermove={ondrag}
+            onpointerup={ondrop}
+            onpointercancel={ondrop}
+            onclick={(e) => e.stopPropagation()}
+            title="Drag to move it; drag a corner to resize it"
+          >
+            {#each ['nw', 'ne', 'sw', 'se'] as corner (corner)}
+              <span class="corner {corner}"></span>
+            {/each}
+          </div>
+        {/if}
+      </div>
     {/if}
 
-    {#if s.loading}
+    {#if s.loading && !s.clips.length}
       <div class="overlay">
         <span class="spinner"></span>
         <p>Reading {s.loading}…</p>
       </div>
-    {:else if !s.source}
+    {:else if !s.hasMedia}
       <div class="empty">
         <span class="empty-icon"><Icon name="scissors" size={24} /></span>
-        <h2>Drop a video to start cutting</h2>
-        <p>Drop it anywhere in this window, or choose it.</p>
-        <button class="btn" onclick={onpick}><Icon name="video" size={16} /> Choose a video</button>
+        <h2>Drop videos, pictures or songs to start</h2>
+        <p>Drop them anywhere in this window, or choose them. Put more on tracks above to lay them over the video.</p>
+        <button class="btn" onclick={onpick}><Icon name="upload" size={16} /> Import media</button>
       </div>
     {/if}
   </div>
 
   <div class="transport">
     <div class="buttons">
-      <button class="btn btn-ghost btn-sm icon-btn" onclick={() => jumpToEdit(-1)} disabled={!s.source} title="Previous cut (Up arrow)" aria-label="Previous cut">
+      <button class="btn btn-ghost btn-sm icon-btn" onclick={() => jumpToEdit(-1)} disabled={!canPlay} title="Previous cut (Up arrow)" aria-label="Previous cut">
         <Icon name="prevEdit" size={16} />
       </button>
-      <button class="btn btn-ghost btn-sm icon-btn" onclick={() => step(-1)} disabled={!s.source} title="Back one frame (Left arrow)" aria-label="Back one frame">
+      <button class="btn btn-ghost btn-sm icon-btn" onclick={() => step(-1)} disabled={!canPlay} title="Back one frame (Left arrow)" aria-label="Back one frame">
         <Icon name="frameBack" size={16} />
       </button>
       <button class="play" onclick={toggle} disabled={!canPlay} aria-label={s.playing ? 'Pause' : 'Play'} title="Play or pause (Space)">
         <Icon name={s.playing ? 'pause' : 'play'} size={18} />
       </button>
-      <button class="btn btn-ghost btn-sm icon-btn" onclick={() => step(1)} disabled={!s.source} title="Forward one frame (Right arrow)" aria-label="Forward one frame">
+      <button class="btn btn-ghost btn-sm icon-btn" onclick={() => step(1)} disabled={!canPlay} title="Forward one frame (Right arrow)" aria-label="Forward one frame">
         <Icon name="frameForward" size={16} />
       </button>
-      <button class="btn btn-ghost btn-sm icon-btn" onclick={() => jumpToEdit(1)} disabled={!s.source} title="Next cut (Down arrow)" aria-label="Next cut">
+      <button class="btn btn-ghost btn-sm icon-btn" onclick={() => jumpToEdit(1)} disabled={!canPlay} title="Next cut (Down arrow)" aria-label="Next cut">
         <Icon name="nextEdit" size={16} />
       </button>
     </div>
@@ -408,6 +664,8 @@
   }
   .stage {
     position: relative;
+    display: grid;
+    place-items: center;
     flex: 1;
     min-height: 0;
     border-radius: var(--radius);
@@ -417,19 +675,75 @@
     border: 1px solid var(--line);
     overflow: hidden;
   }
-  video {
+  .frame {
+    position: relative;
+    background: #000;
+    overflow: hidden;
+    cursor: pointer;
+  }
+  .layer {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }
+  video,
+  img {
     position: absolute;
     inset: 0;
     width: 100%;
     height: 100%;
     object-fit: contain;
     display: block;
-    cursor: pointer;
+  }
+  video {
     visibility: hidden;
   }
   video.front {
     visibility: visible;
   }
+
+  .box {
+    position: absolute;
+    border: 1.5px solid var(--select);
+    box-shadow:
+      0 0 0 1px rgb(0 0 0 / 0.35),
+      inset 0 0 0 1px rgb(0 0 0 / 0.25);
+    cursor: move;
+    touch-action: none;
+  }
+  .box.moving {
+    cursor: grabbing;
+  }
+  .corner {
+    position: absolute;
+    width: 11px;
+    height: 11px;
+    border: 1.5px solid var(--select);
+    border-radius: 2px;
+    background: #fff;
+    box-shadow: 0 0 0 1px rgb(0 0 0 / 0.3);
+  }
+  .corner.nw {
+    left: -6px;
+    top: -6px;
+    cursor: nwse-resize;
+  }
+  .corner.se {
+    right: -6px;
+    bottom: -6px;
+    cursor: nwse-resize;
+  }
+  .corner.ne {
+    right: -6px;
+    top: -6px;
+    cursor: nesw-resize;
+  }
+  .corner.sw {
+    left: -6px;
+    bottom: -6px;
+    cursor: nesw-resize;
+  }
+
   .overlay,
   .empty {
     position: absolute;
@@ -462,6 +776,7 @@
     letter-spacing: -0.01em;
   }
   .empty p {
+    max-width: 46ch;
     color: #9d99b4;
     font-size: 14px;
   }

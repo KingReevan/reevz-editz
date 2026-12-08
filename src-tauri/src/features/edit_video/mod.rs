@@ -1,4 +1,5 @@
-//! Edit video: cut parts out of a video on a timeline, then export the rest as one MP4.
+//! Edit video: put videos, pictures and songs on a timeline of tracks, cut and layer them, then
+//! export the result as one MP4.
 //!
 //! The timeline itself lives in the UI (`src/features/edit-video`); Rust only renders it.
 
@@ -43,16 +44,19 @@ pub async fn edit_video_export(
     let started = Instant::now();
     let job = jobs.start(&job_id, on_event);
 
-    job.stage("Checking your video");
-    // Read again here rather than trusting the UI: the file may have changed since.
-    let source = probe::probe(Path::new(&request.source_path)).await?;
+    job.stage("Checking your files");
+    // Read again here rather than trusting the UI: a file may have changed since.
+    let mut sources = Vec::with_capacity(request.sources.len());
+    for path in &request.sources {
+        sources.push(probe::probe(Path::new(path)).await?);
+    }
     let output = PathBuf::from(&request.output_path);
     let partial = render::partial_path(&output);
     // Holds the filter graph of a long edit, which is too long for a command line.
     let scratch = ScratchDir::new(&format!("edit-video-{job_id}"))?;
     let graph_path = scratch.path().join("graph.txt");
     let target = plan::Target { write_to: &partial, aac_encoder: ffmpeg::aac_encoder().await, graph_path: &graph_path };
-    let plan = plan::build(&request, &source, &target)?;
+    let plan = plan::build(&request, &sources, &target)?;
     if let Some(graph) = &plan.graph_file {
         std::fs::write(&graph_path, graph)?;
     }
