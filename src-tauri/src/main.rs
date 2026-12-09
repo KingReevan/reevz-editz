@@ -29,6 +29,7 @@ fn main() {
             engine::commands::video_thumbnails,
             jobs::cancel_job,
             // Features
+            features::counter_overlay::counter_overlay_export,
             features::edit_video::edit_video_export,
             features::song_over_video::song_over_video_export,
         ])

@@ -50,6 +50,24 @@ volumes, and export an MP4.
   video takes about 2.5 seconds.
 - Sideways phone videos and photos come out upright.
 
+**Counter overlay**: show a running count on a video (juggles, reps, goals, laps, anything)
+and burn it in.
+
+- Play the video and press `Space` (or **Count**) each time it happens; slow it to 0.25× or
+  step a frame at a time with `←`/`→` for fast moves. Each count lands on the exact frame that
+  was on screen. `↑`/`↓` jump between counts, `Backspace` takes one back, and the Counts list
+  goes to or deletes any of them. Undo and redo everything.
+- The counter: words after the number (or none), the number to start at, a dark, light or plain
+  style, and its size. Drag it on the video (it snaps to the middle) or pick one of nine places;
+  it stays inside the picture and grows away from the edge it's near.
+- The look is kept for next time, and so are each video's counts (for the last 20 videos), so a
+  long count survives closing the app.
+- The export keeps the video exactly as it was apart from the counter: the same size (odd sizes
+  and non-square pixels included), every frame at its own time (so the same frame rate, steady
+  or not), 10-bit HDR stays 10-bit (as HEVC), and the sound is copied. The counter is drawn by
+  the same code as the preview, so it looks exactly as previewed. A minute of 1080p at 30 fps
+  exports in about 12 seconds.
+
 ## Run it
 
 You need [Node.js](https://nodejs.org), [Rust](https://rustup.rs) and FFmpeg
@@ -67,7 +85,7 @@ The installer is written to
 
 ```sh
 npm test             # UI unit tests, then Rust unit tests
-npm run test:ui      # only the UI unit tests (the timeline's rules)
+npm run test:ui      # only the UI unit tests (the timeline's and counter's rules)
 npm run test:media   # also runs real FFmpeg exports on generated clips
 npm run check        # type-checks the UI
 ```
@@ -107,6 +125,14 @@ src/                          the UI
       state.svelte.ts         what it knows and its rules
       api.ts                  its Rust command
       SongOverVideo.svelte    its screen, built from Preview, Waveform, SongPart, …
+    counter-overlay/
+      index.ts                its name and icon in the sidebar, and its shortcuts
+      counter.ts              the rules: which number shows on which frame, and where the
+                              counter sits (no UI; tested)
+      badge.ts                draws the counter, for the preview and the export alike
+      state.svelte.ts         the video, the counts, undo and redo, and what's kept
+      Stage.svelte            the video with the counter over it, the transport and Count
+      CounterOverlay.svelte   its screen and keyboard shortcuts
 
 src-tauri/src/                the Rust side
   main.rs                     starts the app and lists every command
@@ -114,7 +140,7 @@ src-tauri/src/                the Rust side
   jobs.rs                     long tasks: progress events and cancel
   engine/                     shared media tools
     ffmpeg.rs                 finds and runs FFmpeg
-    probe.rs                  reads a file's size, length, rotation…
+    probe.rs                  reads a file's size, length, rotation, pixel format…
     waveform.rs               a sound's waveform
     thumbnails.rs             a video's pictures for the timeline, as one tiled image
     render.rs                 runs an export's FFmpeg steps and writes the file safely
@@ -129,6 +155,12 @@ src-tauri/src/                the Rust side
       mod.rs                  the export command
       plan.rs                 the FFmpeg steps for an export, with tests
       media_tests.rs          end-to-end tests with real FFmpeg
+    counter_overlay/
+      mod.rs                  the export command
+      plan.rs                 lays the counter's pictures over the video at exact times
+                              (a concat list), keeping its size and frames, with tests
+      media_tests.rs          checks the counter changes on the marked frames, and that
+                              size, frame rate, 10-bit colour and sound are kept
 ```
 
 ### Adding a tool
@@ -152,8 +184,8 @@ two jobs.
 
 ## Development notes
 
-- In development builds, `window.__reevz.editVideo` and `window.__reevz.songOverVideo` expose
-  the tools' state, and setting
+- In development builds, `window.__reevz.editVideo`, `.songOverVideo` and `.counterOverlay`
+  expose the tools' state, and setting
   `window.__reevzSavePath` answers the next save dialog. This lets automated checks drive the
   app through WebView2's DevTools port: start it with
   `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9223`.

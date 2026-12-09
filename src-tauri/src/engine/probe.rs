@@ -85,6 +85,63 @@ pub async fn probe(path: &Path) -> AppResult<MediaInfo> {
     Ok(info)
 }
 
+/// How a video's picture and sound are stored: what re-encoding it without changing how it looks
+/// needs to know, beyond `MediaInfo`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamFormat {
+    /// The picture's pixel format, such as "yuv420p" or "yuv420p10le" (10-bit, as in HDR video).
+    pub pix_fmt: Option<String>,
+    /// The picture's width as stored, before any turn. Narrower than shown when its pixels
+    /// aren't square.
+    pub stored_width: u32,
+    /// The sound's codec, such as "aac".
+    pub audio_codec: Option<String>,
+}
+
+impl StreamFormat {
+    /// More than 8 bits a colour, as in HDR video.
+    pub fn deep_color(&self) -> bool {
+        let Some(f) = self.pix_fmt.as_deref() else { return false };
+        if ["p010", "p012", "p016"].iter().any(|p| f.starts_with(p)) {
+            return true;
+        }
+        // "yuv420p10le", "gray12be": bits after a p or y. Not "nv12", which is 8-bit.
+        let name = f.trim_end_matches("le").trim_end_matches("be");
+        let digits = name.len() - name.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+        let bits: u32 = name[name.len() - digits..].parse().unwrap_or(0);
+        let before = name[..name.len() - digits].chars().last();
+        bits > 8 && matches!(before, Some('p' | 'y'))
+    }
+}
+
+pub async fn stream_format(path: &Path) -> AppResult<StreamFormat> {
+    let tools = tools()?;
+    let out = command(&tools.ffprobe)
+        .args(["-v", "error", "-print_format", "json", "-show_streams"])
+        .arg(path)
+        .stderr(Stdio::null())
+        .output()
+        .await?;
+    let json: Value = serde_json::from_slice(&out.stdout)?;
+    Ok(parse_stream_format(&json))
+}
+
+/// Builds `StreamFormat` from FFprobe's JSON. Separate from `stream_format` so it can be tested.
+pub fn parse_stream_format(json: &Value) -> StreamFormat {
+    let empty = Vec::new();
+    let streams = json["streams"].as_array().unwrap_or(&empty);
+    let video = streams
+        .iter()
+        .find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"].as_i64() != Some(1));
+    let audio = streams.iter().find(|s| s["codec_type"] == "audio");
+    let text = |v: &Value| v.as_str().map(str::to_owned);
+    StreamFormat {
+        pix_fmt: video.and_then(|v| text(&v["pix_fmt"])),
+        stored_width: video.and_then(|v| v["width"].as_u64()).unwrap_or(0) as u32,
+        audio_codec: audio.and_then(|a| text(&a["codec_name"])),
+    }
+}
+
 /// Clockwise degrees FFmpeg turns an image by when decoding it (from its EXIF orientation).
 async fn image_rotation(path: &Path) -> u32 {
     let Ok(tools) = tools() else { return 0 };
@@ -304,6 +361,31 @@ mod tests {
             "format": { "format_name": "tty", "duration": "0.12" }
         });
         assert!(parse(Path::new("notes.txt"), &j, 10).is_err());
+    }
+
+    #[test]
+    fn stream_format_of_an_hdr_phone_video() {
+        let j = json!({
+            "streams": [
+                { "codec_type": "video", "codec_name": "hevc", "width": 3840, "height": 2160, "pix_fmt": "yuv420p10le" },
+                { "codec_type": "audio", "codec_name": "aac" },
+                { "codec_type": "video", "codec_name": "mjpeg", "width": 320, "pix_fmt": "yuvj420p",
+                  "disposition": { "attached_pic": 1 } }
+            ]
+        });
+        let f = parse_stream_format(&j);
+        assert_eq!(f.pix_fmt.as_deref(), Some("yuv420p10le"));
+        assert_eq!(f.stored_width, 3840);
+        assert_eq!(f.audio_codec.as_deref(), Some("aac"));
+        assert!(f.deep_color());
+        let with = |p: &str| StreamFormat { pix_fmt: Some(p.into()), ..Default::default() };
+        for deep in ["p010le", "yuv422p10le", "yuv420p12be", "gbrp16le"] {
+            assert!(with(deep).deep_color(), "{deep}");
+        }
+        for plain in ["yuv420p", "yuvj420p", "nv12", "yuv410p", "yuv444p", "rgb24"] {
+            assert!(!with(plain).deep_color(), "{plain}");
+        }
+        assert_eq!(parse_stream_format(&json!({})), StreamFormat::default());
     }
 
     #[test]
