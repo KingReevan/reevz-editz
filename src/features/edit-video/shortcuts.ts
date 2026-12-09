@@ -7,7 +7,8 @@ export const shortcuts: Feature['shortcuts'] = {
     "Click the ruler to move the playhead. A video's picture and sound are separate clips: drag across empty space " +
     'to select both (or several), then move, trim or delete them together. Drag a clip to move it, along or up and ' +
     'down tracks (above the top one makes a new track); hold Ctrl while dragging to re-order. Higher video tracks ' +
-    'show over lower ones.',
+    "show over lower ones. On the left of each track, the padlock locks it so its clips can't be changed, and the " +
+    'eye or speaker hides or mutes it.',
   keys: [
     [['Space'], 'Play or pause'],
     [['←', '→'], 'One frame (with Shift: one second)'],

@@ -7,9 +7,14 @@ in the Edit page of DaVinci Resolve, then export it as one MP4.
 
 - **Tracks and layers.** Any number of video tracks (V1, V2…) and sound tracks (A1, A2…).
   Higher video tracks are drawn over lower ones; all sound tracks are heard together. Drag a
-  clip up or down onto another track, or past the top or bottom track to make a new one. The eye
-  hides a video track and the speaker mutes a sound track (both are then left out of the export);
-  **+ Video track** and **+ Sound track** add one, and × removes one with its clips.
+  clip up or down onto another track, or past the top or bottom track to make a new one. On the
+  left of each track, the eye hides a video track and the speaker mutes a sound track (both are
+  then left out of the export); **+ Video track** and **+ Sound track** add one, and × removes one
+  with its clips.
+- **Locked tracks.** The padlock on the left of a track locks it, as in other editors: its clips
+  are striped and can't be selected, moved, trimmed, cut or deleted, nothing can be dropped onto
+  it, and edits that reach across tracks (splitting every track, deleting In to Out, closing a
+  gap) leave it exactly as it is. It still plays and exports; it can still be hidden or muted.
 - **Media.** Import videos, pictures and songs, or drop them on the window. Drag one onto a
   track, or press + to put it at the playhead on the lowest track that's free there; over a
   video, that makes it an overlay. The first video sets the edit's size and frame rate; other

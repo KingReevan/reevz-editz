@@ -9,6 +9,11 @@
 // A video gives two clips, its picture and its sound, and each is its own clip: clicking one
 // selects just that one. What is selected is what gets deleted, moved, swapped, trimmed (where
 // edges line up) or restyled, so selecting a picture and its sound works on both.
+//
+// Each track can be hidden (pictures) or muted (sound), and locked. A locked track's clips can't
+// be selected, so nothing that works on the selection touches them, and the edits that reach
+// across tracks (splitting every track, deleting In to Out, closing a gap, putting files on the
+// timeline) pass them by: they stay exactly where they are until the track is unlocked.
 import { errorMessage } from '$lib/core/errors';
 import { baseName } from '$lib/core/files';
 import { clamp } from '$lib/core/format';
@@ -63,10 +68,21 @@ export interface Format {
   readonly fps: number;
 }
 
-/** One entry per track (V1 or A1 first): true where it's turned off (hidden, or muted). */
+/** A track's switches. */
+export interface TrackState {
+  /** Hidden (pictures) or muted (sound): left out of playback and of the export. */
+  readonly off: boolean;
+  /** Its clips can't be selected or changed. */
+  readonly locked: boolean;
+}
+
+/** A new track: showing (or heard), and unlocked. */
+const OPEN: TrackState = { off: false, locked: false };
+
+/** One entry per track, V1 or A1 first. */
 export interface Tracks {
-  readonly video: readonly boolean[];
-  readonly audio: readonly boolean[];
+  readonly video: readonly TrackState[];
+  readonly audio: readonly TrackState[];
 }
 
 /** What undo brings back. */
@@ -102,7 +118,7 @@ export class EditVideoState {
   /** Timeline frames of the In and Out marks. Delete removes from In up to and including Out. */
   markIn = $state<number | null>(null);
   markOut = $state<number | null>(null);
-  tracks = $state.raw<Tracks>({ video: [false], audio: [false] });
+  tracks = $state.raw<Tracks>({ video: [OPEN], audio: [OPEN] });
   /** Ids of the selected clips. */
   selected = $state.raw<number[]>([]);
   /** A selected gap, which Delete closes. Never at the same time as selected clips. */
@@ -190,8 +206,28 @@ export class EditVideoState {
 
   /** True when `track` is hidden (pictures) or muted (sound). */
   isOff(track: Track) {
+    return this.#trackState(track).off;
+  }
+
+  /** True when `track`'s clips can't be changed. */
+  isLocked(track: Track) {
+    return this.#trackState(track).locked;
+  }
+
+  /** Every locked track. */
+  get lockedTracks(): Track[] {
+    return [...this.videoTracks, ...this.audioTracks].filter((t) => this.isLocked(t));
+  }
+
+  /** True when clip `id` is on a locked track (or gone). */
+  #lockedClip(id: number) {
+    const c = this.clips.find((x) => x.id === id);
+    return !c || this.isLocked(c.track);
+  }
+
+  #trackState(track: Track): TrackState {
     const list = tl.kindOf(track) === 'video' ? this.tracks.video : this.tracks.audio;
-    return list[tl.trackNumber(track) - 1] ?? false;
+    return list[tl.trackNumber(track) - 1] ?? OPEN;
   }
 
   mediaOf(id: number): Media | undefined {
@@ -332,8 +368,9 @@ export class EditVideoState {
     const f = this.playheadFrame;
     const to = f + this.placedLength(m);
     const kind: Kind = m.info.kind === 'audio' ? 'audio' : 'video';
-    const n = tl.freeTrack(this.clips, kind, f, to, kind === 'video' ? this.tracks.video.length : this.tracks.audio.length);
-    const sound = m.info.kind === 'video' && m.info.hasAudio ? tl.freeTrack(this.clips, 'audio', f, to, this.tracks.audio.length) : n;
+    const locked = this.lockedTracks;
+    const n = tl.freeTrack(this.clips, kind, f, to, this.tracks[kind].length, locked);
+    const sound = m.info.kind === 'video' && m.info.hasAudio ? tl.freeTrack(this.clips, 'audio', f, to, this.tracks.audio.length, locked) : n;
     const adding = this.#clipsFor(m, f, n, sound);
     this.#change({ clips: tl.place(this.clips, adding, this.ids) });
     this.selected = adding.map((c) => c.id);
@@ -347,23 +384,57 @@ export class EditVideoState {
     this.selected = adding.map((c) => c.id);
   }
 
+  /** The tracks file `id` would land on if dropped at `spot`, and a locked one that stops it. */
+  dropTarget(id: number, spot: DropSpot): { tracks: Track[]; blocked: Track | null } {
+    const m = this.mediaOf(id);
+    if (!m) return { tracks: [], blocked: null };
+    const land = this.#landing(m, tl.trackNumber(spot.track), spot.frame, this.clips);
+    const tracks: Track[] = [];
+    if (m.info.kind !== 'audio') tracks.push(tl.trackName('video', land.video));
+    if (m.info.hasAudio) tracks.push(tl.trackName('audio', land.sound));
+    return { tracks, blocked: land.blocked };
+  }
+
+  /**
+   * Where file `m` goes when put on track number `n` from frame `at`: its picture on V`n` and its
+   * sound on A`n`. When the track it is put on is locked it can't go there (`blocked`); when only
+   * a video's sound track is locked, the sound goes on the lowest sound track free there.
+   */
+  #landing(m: Media, n: number, at: number, clips: readonly Clip[]) {
+    const main = tl.trackName(m.info.kind === 'audio' ? 'audio' : 'video', n);
+    if (this.isLocked(main)) return { video: n, sound: n, blocked: main };
+    let sound = n;
+    if (m.info.kind === 'video' && m.info.hasAudio && this.isLocked(tl.trackName('audio', n))) {
+      sound = tl.freeTrack(clips, 'audio', at, at + this.placedLength(m), this.tracks.audio.length, this.lockedTracks);
+    }
+    return { video: n, sound, blocked: null };
+  }
+
   /** Puts files one after another from `frame`, on track `track` (or the matching one of the other kind). */
   #placeAll(list: Media[], track: Track, frame: number): Clip[] {
     const n = tl.trackNumber(track);
     let clips = this.clips;
     let at = frame;
     const adding: Clip[] = [];
+    let blocked: Track | null = null;
     for (const m of list) {
       // Songs dropped on an empty timeline go under the pictures, from the start.
       const songFirst = m.info.kind === 'audio' && !this.clips.length && track === 'V1';
       const start = songFirst ? 0 : at;
-      const sound = songFirst ? tl.freeTrack(clips, 'audio', 0, this.placedLength(m), 99) : n;
-      const made = this.#clipsFor(m, start, n, sound);
+      const land = songFirst
+        ? { video: n, sound: tl.freeTrack(clips, 'audio', 0, this.placedLength(m), 99, this.lockedTracks), blocked: null }
+        : this.#landing(m, n, start, clips);
+      if (land.blocked) {
+        blocked = land.blocked;
+        continue;
+      }
+      const made = this.#clipsFor(m, start, land.video, land.sound);
       clips = tl.place(clips, made, this.ids);
       adding.push(...made);
       if (!songFirst) at += this.placedLength(m);
     }
-    this.#change({ clips });
+    if (blocked) this.#tell(`${blocked} is locked. Unlock it with the padlock on the left to put clips on it.`, 'info');
+    if (adding.length) this.#change({ clips });
     return adding;
   }
 
@@ -410,23 +481,46 @@ export class EditVideoState {
   // Tracks
 
   addTrack(kind: Kind) {
-    const tracks = { ...this.tracks, [kind]: [...this.tracks[kind], false] };
+    const tracks = { ...this.tracks, [kind]: [...this.tracks[kind], OPEN] };
     this.#change({ tracks });
   }
 
-  /** Takes a track away with its clips; the tracks above it move down. The last of a kind stays. */
-  removeTrack(track: Track) {
+  /**
+   * Takes a track away with its clips; the tracks above it move down. The last of a kind stays,
+   * and so does a locked track. Returns whether it went.
+   */
+  removeTrack(track: Track): boolean {
     const kind = tl.kindOf(track);
-    if (this.tracks[kind].length <= 1) return;
+    if (this.tracks[kind].length <= 1) return false;
+    if (this.isLocked(track)) {
+      this.#tell(`${track} is locked. Unlock it to remove it.`, 'info');
+      return false;
+    }
     const list = this.tracks[kind].filter((_, i) => i !== tl.trackNumber(track) - 1);
     this.#change({ clips: tl.dropTrack(this.clips, track), tracks: { ...this.tracks, [kind]: list } });
+    return true;
   }
 
   /** Hides or shows a video track; mutes or unmutes a sound track. */
   toggleTrack(track: Track) {
+    this.#setTrack(track, { off: !this.isOff(track) });
+  }
+
+  /** Locks a track, so its clips can't be changed, or unlocks it. Locking lets go of its clips. */
+  toggleLock(track: Track) {
+    const locked = !this.isLocked(track);
+    if (locked) {
+      const mine = new Set(tl.onTrack(this.clips, track).map((c) => c.id));
+      if (this.selected.some((id) => mine.has(id))) this.selected = this.selected.filter((id) => !mine.has(id));
+      if (this.gap?.track === track) this.gap = null;
+    }
+    this.#setTrack(track, { locked });
+  }
+
+  #setTrack(track: Track, change: Partial<TrackState>) {
     const kind = tl.kindOf(track);
     const i = tl.trackNumber(track) - 1;
-    const list = this.tracks[kind].map((off, j) => (j === i ? !off : off));
+    const list = this.tracks[kind].map((t, j) => (j === i ? { ...t, ...change } : t));
     this.#change({ tracks: { ...this.tracks, [kind]: list } });
   }
 
@@ -478,8 +572,8 @@ export class EditVideoState {
     this.markIn = markIn;
     this.markOut = markOut;
     this.tracks = fitTracks(tracks, clips);
-    const ids = new Set(clips.map((c) => c.id));
-    if (this.selected.some((id) => !ids.has(id))) this.selected = this.selected.filter((id) => ids.has(id));
+    // What undo brings back may have gone, or be on a track it locks again.
+    if (this.selected.some((id) => this.#lockedClip(id))) this.selected = this.selected.filter((id) => !this.#lockedClip(id));
     this.gap = null;
     this.playhead = Math.min(this.playhead, this.duration);
   }
@@ -501,11 +595,15 @@ export class EditVideoState {
     this.splitAt(this.playheadFrame, this.selected.length ? this.selected : null);
   }
 
-  /** Cuts clips `ids` (or every clip) in two at timeline frame `f`. */
+  /** Cuts clips `ids` (or every clip) in two at timeline frame `f`, except those on locked tracks. */
   splitAt(f: number, ids: number[] | null = null) {
     if (!this.clips.length) return;
-    const next = tl.splitAt(this.clips, f, ids, this.ids);
-    if (next) this.#change({ clips: next });
+    const chosen = ids ? this.clips.filter((c) => ids.includes(c.id)) : this.clips;
+    const open = chosen.filter((c) => !this.isLocked(c.track)).map((c) => c.id);
+    const next = tl.splitAt(this.clips, f, open, this.ids);
+    if (next) return this.#change({ clips: next });
+    const under = chosen.filter((c) => f > c.at && f < tl.clipEnd(c));
+    if (under.length) this.#tell(lockedText(under.map((c) => c.track), 'cut'), 'info');
     else if (this.clips.some((c) => f > c.at && f < tl.clipEnd(c))) this.#tell("There's already a cut here.", 'info');
     else this.#tell('Move the playhead over a clip to split it.', 'info');
   }
@@ -523,7 +621,7 @@ export class EditVideoState {
   deleteSelected(ripple: boolean) {
     const f = this.playheadFrame;
     if (this.selected.length) {
-      const ids = this.selected;
+      const ids = this.selected.filter((id) => !this.#lockedClip(id));
       const chosen = this.clips.filter((c) => ids.includes(c.id));
       const main = (chosen.find((c) => tl.kindOf(c.track) === 'video') ?? chosen[0])?.track;
       // The playhead moves back with what was after it.
@@ -540,14 +638,18 @@ export class EditVideoState {
     }
     const gap = this.gap;
     if (gap) {
-      this.#change({ clips: tl.closeGap(this.clips, gap) });
+      this.#change({ clips: tl.closeGap(this.clips, gap, this.lockedTracks) });
       this.#playheadTo(f >= gap.to ? f - (gap.to - gap.from) : Math.min(f, gap.from));
       return;
     }
     const range = this.markedRange;
     if (range) {
       const [from, to] = range;
-      this.#change({ clips: tl.removeRange(this.clips, from, to, ripple, this.ids), markIn: null, markOut: null });
+      const inside = this.clips.filter((c) => c.at < to && tl.clipEnd(c) > from);
+      if (inside.length && inside.every((c) => this.isLocked(c.track))) {
+        return this.#tell(lockedText(inside.map((c) => c.track), 'delete'), 'info');
+      }
+      this.#change({ clips: tl.removeRange(this.clips, from, to, ripple, this.ids, this.lockedTracks), markIn: null, markOut: null });
       if (ripple) this.#playheadTo(f >= to ? f - (to - from) : Math.min(f, from));
       return;
     }
@@ -574,6 +676,7 @@ export class EditVideoState {
    * undo once it is done. `ids` picks other clips than the selected ones.
    */
   adjust(change: { look?: Partial<Look>; volume?: number }, done = true, ids: number[] = this.selected) {
+    ids = ids.filter((id) => !this.#lockedClip(id));
     if (!ids.length) return;
     const before = this.#adjusting ?? this.snapshot();
     this.clips = tl.restyle(this.clips, ids, change);
@@ -600,11 +703,13 @@ export class EditVideoState {
    * clip between it and the last one selected on its track (`extend`).
    */
   select(id: number, mode: 'only' | 'toggle' | 'extend' = 'only') {
+    const clip = this.clips.find((c) => c.id === id);
+    if (!clip) return;
+    if (this.isLocked(clip.track)) return this.#tell(lockedText([clip.track], 'change'), 'info');
     this.gap = null;
     if (mode === 'toggle') {
       this.selected = this.selected.includes(id) ? this.selected.filter((x) => x !== id) : [...this.selected, id];
     } else if (mode === 'extend' && this.selected.length) {
-      const clip = this.clips.find((c) => c.id === id)!;
       const track = tl.onTrack(this.clips, clip.track);
       const lastId = this.selected.findLast((x) => track.some((c) => c.id === x)) ?? id;
       const [a, b] = [track.findIndex((c) => c.id === lastId), track.indexOf(clip)].sort((x, y) => x - y);
@@ -614,20 +719,22 @@ export class EditVideoState {
     }
   }
 
-  /** Selects clips `ids` instead of what was selected (a selection box dragged over them). */
+  /** Selects clips `ids` instead of what was selected (a selection box dragged over them), leaving out locked ones. */
   selectMany(ids: number[]) {
+    ids = ids.filter((id) => !this.#lockedClip(id));
     this.gap = null;
     if (ids.length !== this.selected.length || ids.some((x, i) => x !== this.selected[i])) this.selected = ids;
   }
 
   selectGap(gap: Gap) {
     this.selected = [];
-    this.gap = gap;
+    this.gap = this.isLocked(gap.track) ? null : gap;
   }
 
+  /** Selects every clip that isn't on a locked track. */
   selectAll() {
     this.gap = null;
-    this.selected = this.clips.map((c) => c.id);
+    this.selected = this.clips.filter((c) => !this.isLocked(c.track)).map((c) => c.id);
   }
 
   clearSelection() {
@@ -744,6 +851,15 @@ export class EditVideoState {
   }
 }
 
+/** Why clips on `tracks` were left alone: "V1 is locked…", or "V1 and A1 are locked…". */
+function lockedText(tracks: readonly Track[], doing: 'cut' | 'delete' | 'change'): string {
+  const names = [...new Set(tracks)];
+  const list = names.length === 1 ? names[0] : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+  const one = names.length === 1;
+  const what = doing === 'delete' ? 'delete there' : `${doing} ${one ? 'its' : 'their'} clips`;
+  return `${list} ${one ? 'is' : 'are'} locked. Unlock ${one ? 'it' : 'them'} with the padlock on the left to ${what}.`;
+}
+
 /** The frame of an edit made from video `info`: its size (even) and frame rate. */
 function formatOf(info: MediaInfo): Format {
   const even = (x: number) => Math.max(2, Math.floor(x / 2) * 2);
@@ -761,7 +877,7 @@ function fitTracks(tracks: Tracks, clips: readonly Clip[]): Tracks {
     else audio = Math.max(audio, tl.trackNumber(c.track));
   }
   if (video === tracks.video.length && audio === tracks.audio.length) return tracks;
-  const grow = (list: readonly boolean[], n: number) => [...list, ...Array<boolean>(n - list.length).fill(false)];
+  const grow = (list: readonly TrackState[], n: number) => [...list, ...Array<TrackState>(n - list.length).fill(OPEN)];
   return { video: grow(tracks.video, video), audio: grow(tracks.audio, audio) };
 }
 
@@ -793,7 +909,8 @@ function sameClip(a: Clip, b: Clip) {
 
 function sameSnapshot(a: Snapshot, b: Snapshot) {
   if (a.markIn !== b.markIn || a.markOut !== b.markOut || a.clips.length !== b.clips.length) return false;
-  const sameList = (x: readonly boolean[], y: readonly boolean[]) => x.length === y.length && x.every((v, i) => v === y[i]);
+  const sameList = (x: readonly TrackState[], y: readonly TrackState[]) =>
+    x.length === y.length && x.every((t, i) => t.off === y[i].off && t.locked === y[i].locked);
   if (!sameList(a.tracks.video, b.tracks.video) || !sameList(a.tracks.audio, b.tracks.audio)) return false;
   return a.clips.every((c, i) => sameClip(c, b.clips[i]));
 }

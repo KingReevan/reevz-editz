@@ -1,7 +1,8 @@
 <script lang="ts">
   // The timeline: a time ruler, then the tracks. Video tracks stack upward from V1, as in the
   // video itself, where each one is drawn over those below it; sound tracks stack downward from
-  // A1, and are all heard together. Each track's header can hide or mute it, or remove it.
+  // A1, and are all heard together. Each track's header, on the left, can lock it (its clips then
+  // can't be selected or changed, and are drawn striped), hide or mute it, or remove it.
   //
   // Click the ruler to move the playhead. With the selection tool, click a clip to select it
   // (a video's picture and its sound are separate clips), drag across empty space to select every
@@ -32,7 +33,7 @@
   /** Between the video tracks and the sound tracks. */
   const DIVIDE = 12;
   /** Width of the track headers. */
-  const HEAD_W = 96;
+  const HEAD_W = 120;
   /** How close to a clip's edge grabs it. */
   const GRAB = 7;
   /** How close something must be to snap to it. */
@@ -139,14 +140,19 @@
   }
 
   const bladeFrame = $derived.by(() => {
-    if (s.tool !== 'blade' || !hover || !rowAt(hover.y) || drag) return null;
+    if (s.tool !== 'blade' || !hover || drag) return null;
+    const row = rowAt(hover.y);
+    if (!row || s.isLocked(row.track)) return null;
     return snapFrame(s.frameAt(hover.x), hover.x, targets()).frame;
   });
   const cursor = $derived.by(() => {
     if (drag?.kind === 'move') return 'grabbing';
     if (drag?.kind === 'trim' || (hoverEdge && s.tool !== 'blade')) return 'ew-resize';
-    if (s.tool === 'blade' && hover && rowAt(hover.y)) return 'crosshair';
-    return 'default';
+    const row = hover && rowAt(hover.y);
+    if (!hover || !row) return 'default';
+    // Nothing on a locked track can be picked up or cut.
+    if (s.isLocked(row.track) && (s.tool === 'blade' || clipUnder(hover.x, hover.y))) return 'not-allowed';
+    return s.tool === 'blade' ? 'crosshair' : 'default';
   });
 
   // Redraw when Windows switches between light and dark.
@@ -372,6 +378,11 @@
       g.globalAlpha = 1;
     }
 
+    // Locked tracks: stripes over their lanes, moving with the timeline.
+    for (const row of rows) {
+      if (s.isLocked(row.track)) stripe(g, color('--muted'), row.y - 2, row.h + 4);
+    }
+
     // The marked range, over the clips
     const range = s.markedRange;
     if (range) {
@@ -401,25 +412,23 @@
       g.fill();
     }
 
-    // Where a file dragged from the media pool would land
+    // Where a file dragged from the media pool would land (red on a locked track: it can't)
     const spot = s.dropSpot;
     const dropped = s.dragging !== null ? s.mediaOf(s.dragging) : undefined;
     if (spot && dropped) {
       const x0 = s.xOf(spot.frame / fps);
       const x1 = s.xOf((spot.frame + s.placedLength(dropped)) / fps);
-      const n = tl.trackNumber(spot.track);
-      const ghosts: Track[] = [];
-      if (dropped.info.kind !== 'audio') ghosts.push(tl.trackName('video', n));
-      if (dropped.info.hasAudio) ghosts.push(tl.trackName('audio', n));
-      for (const track of ghosts) {
+      const { tracks, blocked } = s.dropTarget(dropped.id, spot);
+      const ink = color(blocked ? '--danger' : '--accent');
+      for (const track of blocked ? [blocked] : tracks) {
         const { y, h } = rowOf(track);
-        g.fillStyle = color('--accent');
+        g.fillStyle = ink;
         g.globalAlpha = 0.28;
         g.beginPath();
         g.roundRect(x0, y, Math.max(2, x1 - x0), h, 5);
         g.fill();
         g.globalAlpha = 1;
-        g.strokeStyle = color('--accent');
+        g.strokeStyle = ink;
         g.lineWidth = 1.5;
         g.stroke();
       }
@@ -558,6 +567,25 @@
   }
 
   /** `text` cut short with an ellipsis to fit in `room` pixels; empty when even a little won't fit. */
+  /** Diagonal stripes across the lane from `y`, `h` high: a locked track. They move with the timeline. */
+  function stripe(g: CanvasRenderingContext2D, ink: string, y: number, h: number) {
+    const step = 8;
+    g.save();
+    g.beginPath();
+    g.rect(0, y, width, h);
+    g.clip();
+    g.strokeStyle = ink;
+    g.globalAlpha = 0.3;
+    g.lineWidth = 1;
+    g.beginPath();
+    for (let x = -(s.scroll % step) - h; x < width + step; x += step) {
+      g.moveTo(x, y + h);
+      g.lineTo(x + h, y);
+    }
+    g.stroke();
+    g.restore();
+  }
+
   function shorten(g: CanvasRenderingContext2D, text: string, room: number) {
     if (g.measureText(text).width <= room) return text;
     let keep = text.length - 1;
@@ -646,7 +674,7 @@
    */
   function edgeAt(x: number, y: number): Edge | null {
     const row = rowAt(y);
-    if (!row) return null;
+    if (!row || s.isLocked(row.track)) return null;
     const list = tl.onTrack(s.clips, row.track);
     let best: Edge | null = null;
     let bestDistance = GRAB + 1;
@@ -695,7 +723,10 @@
     if (edge) return startTrim(edge, s.tool === 'trim', x);
 
     const clip = clipUnder(x, y);
-    if (clip) {
+    if (clip && s.isLocked(clip.track)) {
+      // Its track is locked: selecting it says so, and the press is one on empty space.
+      s.select(clip.id);
+    } else if (clip) {
       const mode = e.ctrlKey || e.metaKey ? 'toggle' : e.shiftKey ? 'extend' : 'only';
       // Pressing a clip that's already selected keeps the selection, so several can be dragged;
       // letting go without dragging then selects just that one.
@@ -890,6 +921,9 @@
       hi = Math.min(hi, count + 1 - n);
     }
     steps = lo <= hi ? clamp(steps, lo, hi) : 0;
+    // Never onto a locked track: back toward where they are until every clip lands on an open one.
+    const open = (k: number) => move.moving.every((c) => !s.isLocked(tl.trackName(tl.kindOf(c.track), tl.trackNumber(c.track) + k)));
+    while (steps !== 0 && !open(steps)) steps -= Math.sign(steps);
     return steps;
   }
 
@@ -948,14 +982,17 @@
 
   function removeTrack(track: Track) {
     const had = s.clips.some((c) => c.track === track);
-    s.removeTrack(track);
-    if (had) s.tell(`${track} and its clips were removed. Ctrl+Z brings them back.`);
+    if (s.removeTrack(track) && had) s.tell(`${track} and its clips were removed. Ctrl+Z brings them back.`);
   }
 
   function toggleTitle(row: Row) {
     const off = s.isOff(row.track);
     if (row.kind === 'video') return off ? `Show ${row.track}` : `Hide ${row.track} in the video`;
     return off ? `Unmute ${row.track}` : `Mute ${row.track}`;
+  }
+
+  function lockTitle(row: Row) {
+    return s.isLocked(row.track) ? `Unlock ${row.track}` : `Lock ${row.track}, so its clips can't be changed`;
   }
 
   // Toolbar
@@ -1068,15 +1105,22 @@
             <Icon name="plus" size={12} /> Video track
           </button>
           {#each rows as row (row.track)}
-            <div class="head" class:off={s.isOff(row.track)} style:top="{row.y}px" style:height="{row.h}px">
+            {@const off = s.isOff(row.track)}
+            {@const locked = s.isLocked(row.track)}
+            <div class="head" class:off class:locked style:top="{row.y}px" style:height="{row.h}px">
               <span class="name">{row.track}</span>
-              <button class="tiny" onclick={() => s.toggleTrack(row.track)} title={toggleTitle(row)} aria-label={toggleTitle(row)} aria-pressed={s.isOff(row.track)}>
-                <Icon name={row.kind === 'video' ? (s.isOff(row.track) ? 'eyeOff' : 'eye') : s.isOff(row.track) ? 'mute' : 'volume'} size={13} />
+              <button class="tiny lock" onclick={() => s.toggleLock(row.track)} title={lockTitle(row)} aria-label={lockTitle(row)} aria-pressed={locked}>
+                <Icon name={locked ? 'lock' : 'unlock'} size={13} />
               </button>
-              {#if (row.kind === 'video' ? s.tracks.video.length : s.tracks.audio.length) > 1}
+              <button class="tiny toggle" onclick={() => s.toggleTrack(row.track)} title={toggleTitle(row)} aria-label={toggleTitle(row)} aria-pressed={off}>
+                <Icon name={row.kind === 'video' ? (off ? 'eyeOff' : 'eye') : off ? 'mute' : 'volume'} size={13} />
+              </button>
+              {#if s.tracks[row.kind].length > 1 && !locked}
                 <button class="tiny remove" onclick={() => removeTrack(row.track)} title="Remove {row.track} and its clips" aria-label="Remove {row.track}">
                   <Icon name="x" size={12} />
                 </button>
+              {:else}
+                <span class="tiny-room"></span>
               {/if}
             </div>
           {/each}
@@ -1262,6 +1306,7 @@
     text-decoration: line-through;
   }
   .tiny {
+    flex: none;
     display: grid;
     place-items: center;
     width: 22px;
@@ -1270,15 +1315,27 @@
     border: 0;
     border-radius: 6px;
     background: transparent;
-    color: var(--faint);
+    color: var(--muted);
     cursor: pointer;
   }
   .tiny:hover {
     background: var(--surface);
     color: var(--ink);
   }
-  .head.off .tiny[aria-pressed='true'] {
+  .head.off .tiny.toggle {
     color: var(--danger);
+    background: var(--danger-soft);
+  }
+  .head.locked {
+    color: var(--ink);
+  }
+  .head.locked .tiny.lock {
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .tiny-room {
+    flex: none;
+    width: 22px;
   }
   .tiny.remove {
     opacity: 0;

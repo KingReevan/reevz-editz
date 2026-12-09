@@ -313,3 +313,35 @@ test('finds what to snap to', () => {
   assert.equal(nearest(16, [0, 10, 20], 5), 20);
   assert.equal(nearest(15, [0, 30], 5), null);
 });
+
+test('locked tracks are passed by: their clips stay exactly as they are', () => {
+  // A song on A2, locked, under a video and its sound.
+  const song: Clip = { id: 30, track: 'A2', source: 2, start: 0, end: 200, at: 0 };
+  const list = [...pairs([0, 100], [200, 250]), song];
+
+  // Deleting In to Out cuts and closes up every other track; the song is untouched.
+  const rippled = removeRange(list, 90, 120, true, ids(), ['A2']);
+  assert.deepEqual(layout(rippled), ['0:0-90', '90:220-250']);
+  assert.deepEqual(layout(rippled, 'A1'), ['0:0-90', '90:220-250']);
+  assert.deepEqual(layout(rippled, 'A2'), ['0:0-200']);
+  assert.deepEqual(rippled.find((c) => c.track === 'A2'), song);
+  // Without ripple too; and a locked picture track keeps its picture while the sound goes.
+  assert.deepEqual(layout(removeRange(list, 90, 120, false, ids(), ['A2']), 'A2'), ['0:0-200']);
+  const keepPicture = removeRange(list, 90, 120, true, ids(), ['V1']);
+  assert.deepEqual(layout(keepPicture), ['0:0-100', '100:200-250']);
+  assert.deepEqual(layout(keepPicture, 'A1'), ['0:0-90', '90:220-250']);
+
+  // Closing a gap moves the other empty tracks there, but not a locked one.
+  const gapped = remove(pairs([0, 10], [20, 30], [40, 50]), [2, 12]);
+  const gap = gapAt(gapped, 'V1', 15)!;
+  assert.deepEqual(layout(closeGap(gapped, gap, ['A1']), 'A1'), ['0:0-10', '20:40-50']);
+  assert.deepEqual(layout(closeGap(gapped, gap, ['A1'])), ['0:0-10', '10:40-50']);
+  // A gap on a locked track doesn't close at all.
+  assert.deepEqual(closeGap(gapped, gap, ['V1']), gapped);
+
+  // Something new goes on the lowest free track that isn't locked, or a new one.
+  assert.equal(freeTrack(list, 'audio', 300, 310, 2), 1);
+  assert.equal(freeTrack(list, 'audio', 300, 310, 2, ['A1']), 2);
+  assert.equal(freeTrack(list, 'audio', 300, 310, 2, ['A1', 'A2']), 3);
+  assert.equal(freeTrack(list, 'video', 0, 10, 1, ['V1']), 2);
+});

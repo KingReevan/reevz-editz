@@ -21,7 +21,8 @@
 // are selected).
 //
 // Every function returns a new list, sorted by track (V1, V2…, then A1, A2…) and then by position
-// (see `tidy`).
+// (see `tidy`). Those that change more than the clips they are given take a list of locked tracks,
+// whose clips they leave exactly as they are.
 
 export type Kind = 'video' | 'audio';
 /** A track's name: V1, V2… for pictures, A1, A2… for sound. */
@@ -150,10 +151,21 @@ export function edges(clips: readonly Clip[]): number[] {
   return [...set].sort((a, b) => a - b);
 }
 
-/** The lowest track of `kind` (up to `count`) that is empty from timeline frame `from` up to `to`; `count + 1` when none is. */
-export function freeTrack(clips: readonly Clip[], kind: Kind, from: number, to: number, count: number): number {
+/**
+ * The lowest track of `kind` (up to `count`) that is empty from timeline frame `from` up to `to`
+ * and not `locked`; `count + 1` (a new track) when none is.
+ */
+export function freeTrack(
+  clips: readonly Clip[],
+  kind: Kind,
+  from: number,
+  to: number,
+  count: number,
+  locked: readonly Track[] = [],
+): number {
   for (let n = 1; n <= count; n++) {
     const track = trackName(kind, n);
+    if (locked.includes(track)) continue;
     if (!clips.some((c) => c.track === track && c.at < to && clipEnd(c) > from)) return n;
   }
   return count + 1;
@@ -192,16 +204,25 @@ export function rippleRemove(clips: readonly Clip[], ids: readonly number[]): Cl
 }
 
 /**
- * Removes timeline frames `from` up to (not including) `to` from every track. With `ripple`,
- * everything after moves back to close the gap; otherwise the gap stays.
+ * Removes timeline frames `from` up to (not including) `to` from every track but the `locked`
+ * ones. With `ripple`, everything after moves back to close the gap; otherwise the gap stays.
  */
-export function removeRange(clips: readonly Clip[], from: number, to: number, ripple: boolean, make: Ids): Clip[] {
+export function removeRange(
+  clips: readonly Clip[],
+  from: number,
+  to: number,
+  ripple: boolean,
+  make: Ids,
+  locked: readonly Track[] = [],
+): Clip[] {
   if (to < from) [from, to] = [to, from];
   if (from === to) return clips.slice();
-  let out = splitAt(clips, from, null, make) ?? clips.slice();
-  out = splitAt(out, to, null, make) ?? out;
-  out = out.filter((c) => !(c.at >= from && clipEnd(c) <= to));
-  if (ripple) out = out.map((c) => (c.at >= to ? { ...c, at: c.at - (to - from) } : c));
+  const open = (c: Clip) => !locked.includes(c.track);
+  const ids = (list: readonly Clip[]) => list.filter(open).map((c) => c.id);
+  let out = splitAt(clips, from, ids(clips), make) ?? clips.slice();
+  out = splitAt(out, to, ids(out), make) ?? out;
+  out = out.filter((c) => !open(c) || !(c.at >= from && clipEnd(c) <= to));
+  if (ripple) out = out.map((c) => (open(c) && c.at >= to ? { ...c, at: c.at - (to - from) } : c));
   return tidy(out);
 }
 
@@ -218,12 +239,14 @@ export function gapAt(clips: readonly Clip[], track: Track, f: number): Gap | nu
 
 /**
  * Closes a gap: what comes after it on its track moves back. Every other track that is empty
- * there as well moves too, so pictures, overlays and sound stay in step.
+ * there as well moves too, so pictures, overlays and sound stay in step; `locked` tracks don't
+ * (and a gap on one doesn't close).
  */
-export function closeGap(clips: readonly Clip[], gap: Gap): Clip[] {
+export function closeGap(clips: readonly Clip[], gap: Gap, locked: readonly Track[] = []): Clip[] {
+  if (locked.includes(gap.track)) return clips.slice();
   const len = gap.to - gap.from;
   const busy = new Set(clips.filter((c) => c.at < gap.to && clipEnd(c) > gap.from).map((c) => c.track));
-  const moves = (track: Track) => track === gap.track || !busy.has(track);
+  const moves = (track: Track) => !locked.includes(track) && (track === gap.track || !busy.has(track));
   return tidy(clips.map((c) => (moves(c.track) && c.at >= gap.to ? { ...c, at: c.at - len } : c)));
 }
 
