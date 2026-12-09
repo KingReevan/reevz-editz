@@ -106,8 +106,6 @@
         </li>
       {/each}
     </ul>
-  {:else}
-    <p class="empty">Import videos, pictures and songs, or drop them on the window. The first video sets the size and frame rate of the edit.</p>
   {/if}
   {#if s.loading}
     <p class="loading"><span class="spinner"></span> Reading {s.loading}…</p>
@@ -218,7 +216,6 @@
   .remove:focus-visible {
     opacity: 1;
   }
-  .empty,
   .loading {
     color: var(--muted);
     font-size: 13px;

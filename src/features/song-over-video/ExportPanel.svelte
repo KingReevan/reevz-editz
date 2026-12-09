@@ -7,6 +7,7 @@
   import Card from '$lib/ui/Card.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import ProgressBar from '$lib/ui/ProgressBar.svelte';
+  import Toggle from '$lib/ui/Toggle.svelte';
   import { startExport, type ExportResult } from './api';
   import type { SongOverVideoState } from './state.svelte';
 
@@ -109,6 +110,12 @@
       </div>
     {/if}
 
+    <div class="short">
+      <Toggle label="Making a YouTube Short" hint="Checks the 3-minute limit and shape" bind:checked={s.makingShort}>
+        <Icon name="phone" size={15} />
+      </Toggle>
+    </div>
+
     {#each s.shortsProblems as problem (problem)}
       <p class="note warn"><Icon name="phone" size={15} /><span>{problem}</span></p>
     {/each}
@@ -160,6 +167,12 @@
   .summary {
     display: grid;
     gap: 3px;
+  }
+  .short {
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: var(--surface);
+    border: 1px solid var(--line);
   }
   .summary .num {
     font-weight: 600;

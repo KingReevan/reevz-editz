@@ -10,3 +10,6 @@ src-tauri/gen/schemas/
 Thumbs.db
 .vscode/*
 !.vscode/extensions.json
+
+# Pinpoint review files
+.pinpoint/

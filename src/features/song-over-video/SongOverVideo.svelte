@@ -2,7 +2,6 @@
   // Song over video: the screen. Layout and wiring only; the rules live in state.svelte.ts.
   import { AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, onFileDrop, pickFile } from '$lib/core/files';
   import Icon from '$lib/ui/Icon.svelte';
-  import Toggle from '$lib/ui/Toggle.svelte';
   import type { FeatureProps } from '../types';
   import ExportPanel from './ExportPanel.svelte';
   import MediaPanel from './MediaPanel.svelte';
@@ -62,11 +61,6 @@
     <div>
       <h1>Song over video</h1>
       <p>Add a song to a video, or turn one image into a music video. Pick the part of the song, then export an MP4.</p>
-    </div>
-    <div class="shorts">
-      <Toggle label="Making a YouTube Short" hint="Checks the 3-minute limit and shape" bind:checked={s.makingShort}>
-        <Icon name="phone" size={15} />
-      </Toggle>
     </div>
   </header>
 
@@ -135,13 +129,6 @@
     margin-top: 3px;
     color: var(--muted);
     font-size: 14px;
-  }
-  .shorts {
-    flex: none;
-    padding: 10px 14px;
-    border-radius: 12px;
-    background: var(--panel);
-    border: 1px solid var(--line);
   }
 
   .toast {

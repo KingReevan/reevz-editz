@@ -9,14 +9,39 @@
   let activeId = $state(features[0]?.id ?? SETTINGS);
   refreshEngine();
 
+  // The sidebar can fold down to its icons; it stays the way it was left.
+  const SIDEBAR_KEY = 'reevz.sidebar';
+  let collapsed = $state(savedSidebar() === 'collapsed');
+
+  function savedSidebar() {
+    try {
+      return localStorage.getItem(SIDEBAR_KEY);
+    } catch {
+      return null;
+    }
+  }
+
+  function toggleSidebar() {
+    collapsed = !collapsed;
+    try {
+      localStorage.setItem(SIDEBAR_KEY, collapsed ? 'collapsed' : 'open');
+    } catch {
+      // Storage blocked: it just opens unfolded next time.
+    }
+  }
+
+  /** A sidebar item's tooltip: with its name too while only its icon shows. */
+  const tip = (name: string, about: string) => (collapsed ? `${name}: ${about}` : about);
+
   /** "ffmpeg version 8.1.1-full_build-www.gyan.dev Copyright…" → "FFmpeg 8.1.1" */
   const ffmpegLabel = $derived.by(() => {
     const v = engine.status?.ffmpegVersion?.match(/version\s+n?([\d.]+)/i)?.[1];
     return v ? `FFmpeg ${v}` : 'FFmpeg ready';
   });
+  const engineText = $derived(!engine.status ? 'Starting…' : engine.status.ready ? ffmpegLabel : 'FFmpeg not found');
 </script>
 
-<div class="shell">
+<div class="shell" class:collapsed>
   <aside class="sidebar">
     <div class="brand">
       <img src="/logo.svg" alt="" width="34" height="34" />
@@ -24,6 +49,15 @@
         <strong>Reevz Editz</strong>
         <span>Video editor</span>
       </div>
+      <button
+        class="fold"
+        onclick={toggleSidebar}
+        title={collapsed ? 'Expand the sidebar' : 'Collapse the sidebar'}
+        aria-label={collapsed ? 'Expand the sidebar' : 'Collapse the sidebar'}
+        aria-expanded={!collapsed}
+      >
+        <Icon name={collapsed ? 'sidebarOpen' : 'sidebarClose'} size={17} />
+      </button>
     </div>
 
     <nav aria-label="Tools">
@@ -33,7 +67,7 @@
           class="nav-item"
           class:active={f.id === activeId}
           aria-current={f.id === activeId ? 'page' : undefined}
-          title={f.summary}
+          title={tip(f.title, f.summary)}
           onclick={() => (activeId = f.id)}
         >
           <Icon name={f.icon} size={18} />
@@ -43,15 +77,15 @@
     </nav>
 
     <div class="foot">
-      <div class="engine" class:bad={engine.status && !engine.status.ready}>
+      <div class="engine" class:bad={engine.status && !engine.status.ready} title={collapsed ? engineText : undefined}>
         {#if !engine.status}
-          <span class="dot"></span> Starting…
+          <span class="dot"></span> <span>Starting…</span>
         {:else if engine.status.ready}
           <span class="dot"></span>
-          <span title={engine.status.ffmpegVersion ?? ''}>{ffmpegLabel}</span>
+          <span title={engine.status.ffmpegVersion ?? ''}>{engineText}</span>
         {:else}
           <span class="dot"></span>
-          <span title={engine.status.message ?? ''}>FFmpeg not found</span>
+          <span title={engine.status.message ?? ''}>{engineText}</span>
         {/if}
       </div>
 
@@ -59,7 +93,7 @@
         class="nav-item"
         class:active={activeId === SETTINGS}
         aria-current={activeId === SETTINGS ? 'page' : undefined}
-        title="Shortcuts, and every other setting"
+        title={tip('Settings', 'Shortcuts, and every other setting')}
         onclick={() => (activeId = SETTINGS)}
       >
         <Icon name="settings" size={18} />
@@ -92,6 +126,15 @@
     display: grid;
     grid-template-columns: 220px minmax(0, 1fr);
     height: 100%;
+    transition: grid-template-columns 0.18s ease;
+  }
+  .shell.collapsed {
+    grid-template-columns: 68px minmax(0, 1fr);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .shell {
+      transition: none;
+    }
   }
 
   .sidebar {
@@ -101,12 +144,35 @@
     padding: 18px 12px 14px;
     background: var(--sidebar);
     border-right: 1px solid var(--line);
+    overflow: hidden;
   }
   .brand {
     display: flex;
     align-items: center;
     gap: 11px;
     padding: 2px 8px;
+    white-space: nowrap;
+  }
+  .fold {
+    flex: none;
+    margin-left: auto;
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--faint);
+    cursor: pointer;
+    transition:
+      background 0.12s,
+      color 0.12s;
+  }
+  .fold:hover {
+    background: var(--surface);
+    color: var(--ink);
   }
   .brand img {
     border-radius: 9px;
@@ -139,11 +205,13 @@
     color: var(--faint);
   }
   .nav-item {
+    position: relative;
     display: flex;
     align-items: center;
     gap: 10px;
     width: 100%;
     padding: 9px 10px;
+    white-space: nowrap;
     border: 0;
     border-radius: 9px;
     background: transparent;
@@ -167,6 +235,48 @@
   }
   .nav-item.active :global(.icon) {
     color: var(--accent);
+  }
+  /* A thin line between each tool and the next, in the middle of the space between them. */
+  nav .nav-item + .nav-item {
+    margin-top: 6px;
+  }
+  nav .nav-item + .nav-item::before {
+    content: '';
+    position: absolute;
+    left: 10px;
+    right: 10px;
+    top: -5px;
+    height: 1px;
+    background: var(--line);
+    pointer-events: none;
+  }
+
+  /* Folded: icons only; each one's name shows when the pointer rests on it. */
+  .collapsed .brand {
+    flex-direction: column;
+    gap: 14px;
+    padding: 2px 0;
+  }
+  .collapsed .brand div,
+  .collapsed .nav-label,
+  .collapsed .nav-item span,
+  .collapsed .engine span:not(.dot) {
+    display: none;
+  }
+  .collapsed .fold {
+    margin-left: 0;
+  }
+  .collapsed .nav-item {
+    justify-content: center;
+    padding: 9px 0;
+  }
+  .collapsed nav .nav-item + .nav-item::before {
+    left: 8px;
+    right: 8px;
+  }
+  .collapsed .engine {
+    justify-content: center;
+    padding: 4px 0;
   }
 
   .foot {
