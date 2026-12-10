@@ -5,6 +5,11 @@ export interface ExportRequest {
   outputPath: string;
   /** The files the edit uses; each clip names its file by its place in this list. */
   sources: string[];
+  /**
+   * Text clips' pictures: PNG files in base64, drawn at the finished video's size. They count as
+   * sources after `sources` (the first is number `sources.length`).
+   */
+  texts: string[];
   /** The finished video's frame. */
   width: number;
   height: number;
@@ -34,6 +39,9 @@ export interface Piece {
   opacity: number;
   /** How loud a sound clip is, 0–1. */
   volume: number;
+  /** Seconds a picture takes to fade in at its start and out at its end (text clips). */
+  fadeIn: number;
+  fadeOut: number;
 }
 
 export interface ExportResult {

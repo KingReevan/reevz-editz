@@ -4,7 +4,8 @@
 // Tracks are layers, as in any video editor:
 // - video tracks V1, V2, V3… hold pictures (videos and still images). Each one is drawn over the
 //   ones below it, so a clip on V2 covers V1 wherever it is, and can be made smaller, moved or
-//   faded (its `look`) to show what's under it: an overlay;
+//   faded (its `look`) to show what's under it: an overlay. Text clips (see text.ts) sit there
+//   too, like still pictures that carry their words instead of coming from a file;
 // - sound tracks A1, A2… are all heard together.
 //
 // Everything is counted in whole frames at the edit's frame rate, so a cut always falls between
@@ -23,6 +24,8 @@
 // Every function returns a new list, sorted by track (V1, V2…, then A1, A2…) and then by position
 // (see `tidy`). Those that change more than the clips they are given take a list of locked tracks,
 // whose clips they leave exactly as they are.
+
+import type { TextStyle } from './text';
 
 export type Kind = 'video' | 'audio';
 /** A track's name: V1, V2… for pictures, A1, A2… for sound. */
@@ -63,6 +66,8 @@ export interface Clip {
   readonly look?: Look;
   /** How loud a sound clip is, 0–1: 1 when not given. */
   readonly volume?: number;
+  /** A text clip's words and style (see text.ts); its `source` is then `TEXT_SOURCE`, no file. */
+  readonly text?: TextStyle;
 }
 
 /** A stretch that plays without a jump: clips of one file that follow on in the timeline and in the file. */
@@ -444,16 +449,26 @@ export function dropTrack(clips: readonly Clip[], track: Track): Clip[] {
   );
 }
 
-/** Changes the look or loudness of clips `ids`. */
-export function restyle(clips: readonly Clip[], ids: readonly number[], change: { look?: Partial<Look>; volume?: number }): Clip[] {
+/** What `restyle` can change. */
+export interface Restyle {
+  look?: Partial<Look>;
+  volume?: number;
+  /** Words or style of text clips (others are left alone). */
+  text?: Partial<TextStyle>;
+}
+
+/** Changes the look, loudness or text of clips `ids`. */
+export function restyle(clips: readonly Clip[], ids: readonly number[], change: Restyle): Clip[] {
   return clips.map((c) => {
     if (!ids.includes(c.id)) return c;
+    let out = c;
+    if (change.text && out.text) out = { ...out, text: { ...out.text, ...change.text } };
     if (change.look && kindOf(c.track) === 'video') {
-      const look = { ...lookOf(c), ...change.look };
-      return isPlain(look) ? withoutLook(c) : { ...c, look };
+      const look = { ...lookOf(out), ...change.look };
+      out = isPlain(look) ? withoutLook(out) : { ...out, look };
     }
-    if (change.volume !== undefined && kindOf(c.track) === 'audio') return { ...c, volume: change.volume };
-    return c;
+    if (change.volume !== undefined && kindOf(c.track) === 'audio') out = { ...out, volume: change.volume };
+    return out;
   });
 }
 

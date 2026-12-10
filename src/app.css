@@ -36,6 +36,8 @@
   --clip-video-line: #4d4399;
   --clip-still: #3b2149;
   --clip-still-line: #7a4596;
+  --clip-text: #4a3418;
+  --clip-text-line: #a8732e;
   --clip-audio: #15352f;
   --clip-audio-line: #2a6355;
   --clip-audio-wave: #5bd6a0;
@@ -77,6 +79,8 @@
     --clip-video-line: #a598ee;
     --clip-still: #f0d8f5;
     --clip-still-line: #c890d8;
+    --clip-text: #fbe6c8;
+    --clip-text-line: #e0a85a;
     --clip-audio: #cdeee0;
     --clip-audio-line: #86cfb0;
     --clip-audio-wave: #1a8f5f;

@@ -16,13 +16,18 @@
   // With a picture clip selected, a box with corner handles shows where it is: drag it to move
   // the picture, drag a corner to make it bigger or smaller.
   //
+  // Text clips show as pictures drawn by textArt.ts (the same the export lays in), faded in and
+  // out at their ends. Double-click a selected text to type on it; Esc or clicking away finishes.
+  //
   // The button at the bottom right shows the stage full screen (the window goes full screen
   // with it); there the pointer and the button hide while the mouse is still during playback.
   import { untrack } from 'svelte';
   import { clamp, timecode } from '$lib/core/format';
   import Icon from '$lib/ui/Icon.svelte';
+  import { fadeAt, type TextStyle } from './text';
+  import { familyOf, pixelsOf, textPicture, type TextPicture } from './textArt';
   import * as tl from './timeline';
-  import type { Look, Run, Track } from './timeline';
+  import type { Clip, Look, Run, Track } from './timeline';
   import type { EditVideoState } from './state.svelte';
 
   let { s, onpick }: { s: EditVideoState; onpick: () => void } = $props();
@@ -163,10 +168,14 @@
   class Layer {
     readonly track: Track;
     readonly lane: Lane;
-    /** What shows: a video element, a still picture, or nothing (what's below shows through). */
-    mode = $state<'none' | 'video' | 'still'>('none');
+    /** What shows: a video element, a still picture, text, or nothing (what's below shows through). */
+    mode = $state<'none' | 'video' | 'still' | 'text'>('none');
     look = $state.raw<Look>(tl.PLAIN);
     still = $state('');
+    /** The text showing, drawn. */
+    text = $state.raw<TextPicture | null>(null);
+    /** How far a text has faded in or out, 0–1. */
+    fade = $state(1);
 
     constructor(track: Track) {
       this.track = track;
@@ -224,6 +233,7 @@
     s.peek;
     s.tracks;
     s.media;
+    s.fontsReady;
     layers;
     sounds;
     if (s.playing) return;
@@ -247,11 +257,16 @@
     for (const layer of layers) {
       const peek = peeked?.track === layer.track ? peeked : null;
       const clip = peek ?? (s.isOff(layer.track) ? null : tl.clipAt(s.clips, layer.track, f));
+      if (clip?.text) {
+        showText(layer, clip, clip.text, peek ? clip.at + (s.peek!.frame - clip.start) : f);
+        continue;
+      }
       const m = clip ? s.mediaOf(clip.source) : undefined;
       if (!clip || !m) {
         layer.mode = 'none';
         continue;
       }
+      layer.fade = 1;
       layer.look = tl.lookOf(clip);
       if (m.info.kind === 'image') {
         layer.still = m.url;
@@ -271,6 +286,15 @@
       const r = lane.runs[i >= 0 ? i : lane.runs.findIndex((x) => x.at > f)];
       if (r) lane.load(lane.front, r.source);
     }
+  }
+
+  /** Shows text clip `clip` on `layer` at timeline frame `f`, faded as it is there. */
+  function showText(layer: Layer, clip: Clip, text: TextStyle, f: number) {
+    const { width, height } = s.format;
+    layer.text = textPicture(text, width, height);
+    layer.look = tl.lookOf(clip);
+    layer.fade = fadeAt(text, (f - clip.at) / s.fps, tl.clipLength(clip) / s.fps);
+    layer.mode = 'text';
   }
 
   function seekTo(el: HTMLMediaElement, t: number) {
@@ -407,11 +431,16 @@
       const lane = layer.lane;
       const clip = s.isOff(layer.track) ? null : tl.clipAt(s.clips, layer.track, frame);
       const m = clip ? s.mediaOf(clip.source) : undefined;
-      if (clip && m?.info.kind === 'image') {
+      if (clip?.text) {
+        // Between frames too, so a fade is smooth.
+        showText(layer, clip, clip.text, f);
+      } else if (clip && m?.info.kind === 'image') {
         layer.still = m.url;
         layer.mode = 'still';
+        layer.fade = 1;
       } else {
         layer.mode = clip && lane.cur >= 0 ? 'video' : 'none';
+        layer.fade = 1;
       }
       if (clip) layer.look = tl.lookOf(clip);
 
@@ -502,17 +531,80 @@
     const f = s.playheadFrame;
     const clip = s.selectedPictures.findLast((c) => !s.isOff(c.track) && c.at <= f && f < tl.clipEnd(c));
     const m = clip ? s.mediaOf(clip.source) : undefined;
-    if (!clip || !m) return null;
+    if (!clip || (!m && !clip.text)) return null;
     const look = tl.lookOf(clip);
     const { width, height } = s.format;
-    const sw = m.info.width || width;
-    const sh = m.info.height || height;
-    const fit = Math.min(width / sw, height / sh) * look.scale * (box.w / width);
+    s.fontsReady;
+    // Text shows at its own size (scaled by its look); a picture is first fitted in the frame.
+    const drawn = clip.text ? textPicture(clip.text, width, height) : null;
+    const sw = drawn?.width ?? (m?.info.width || width);
+    const sh = drawn?.height ?? (m?.info.height || height);
+    const fit = (drawn ? 1 : Math.min(width / sw, height / sh)) * look.scale * (box.w / width);
     const [w, h] = [sw * fit, sh * fit];
     const cx = box.w / 2 + look.x * box.w;
     const cy = box.h / 2 + look.y * box.h;
-    return { id: clip.id, look, left: cx - w / 2, top: cy - h / 2, w, h };
+    return { id: clip.id, track: clip.track, text: clip.text ?? null, look, left: cx - w / 2, top: cy - h / 2, w, h };
   });
+
+  // Typing on a text in the viewer
+
+  /** The text clip being typed on, and the words as it was before. */
+  let editing = $state.raw<{ id: number; track: Track } | null>(null);
+
+  /** Double-clicking the selected text starts typing on it. */
+  function ondblclick(e: MouseEvent) {
+    e.stopPropagation();
+    const h = handle;
+    if (!h?.text || s.isLocked(h.track)) return;
+    editing = { id: h.id, track: h.track };
+  }
+
+  /** Puts the caret at the end of the words, all selected, ready to type over or add to. */
+  function focusField(node: HTMLTextAreaElement) {
+    node.focus();
+    node.select();
+  }
+
+  function ontype(e: Event) {
+    if (!editing) return;
+    s.adjust({ text: { content: (e.currentTarget as HTMLTextAreaElement).value } }, false, [editing.id]);
+  }
+
+  /** Done typing: one undo step for all of it. */
+  function endTyping() {
+    if (!editing) return;
+    s.adjust({}, true, [editing.id]);
+    editing = null;
+  }
+
+  function onfieldkey(e: KeyboardEvent) {
+    if (e.key === 'Escape' || (e.key === 'Enter' && (e.ctrlKey || e.metaKey))) {
+      e.preventDefault();
+      e.stopPropagation();
+      endTyping();
+    }
+  }
+
+  // The clip being typed on went away, or another was selected: stop typing on it.
+  $effect(() => {
+    const id = editing?.id;
+    const h = handle;
+    if (id !== undefined && (!h || h.id !== id || !h.text)) untrack(endTyping);
+  });
+
+  /** The words field's look: the text's own font and colour, at the size it shows. */
+  function fieldStyle(t: TextStyle, scale: number) {
+    const px = pixelsOf(t, s.format.width, s.format.height) * scale * (box.w / s.format.width);
+    const back = t.box ? `color-mix(in srgb, ${t.boxColor} ${Math.round(t.boxOpacity * 100)}%, transparent)` : 'rgb(0 0 0 / 0.3)';
+    return [
+      `font: ${t.italic ? 'italic ' : ''}${t.bold ? 700 : 500} ${px}px/1.22 ${familyOf(t.font)}`,
+      `color: ${t.color}`,
+      `text-align: ${t.align}`,
+      `background: ${back}`,
+      `padding: ${t.box ? `${px * 0.28}px ${px * 0.55}px` : '0 2px'}`,
+      `border-radius: ${t.box ? Math.min(t.boxRadius * (px / t.size), px) : 2}px`,
+    ].join(';');
+  }
 
   type Grab = { kind: 'move' | 'size'; x: number; y: number; look: Look; id: number; cx: number; cy: number; reach: number };
   let grab = $state.raw<Grab | null>(null);
@@ -610,7 +702,12 @@
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
       <div class="frame" style:width="{box.w}px" style:height="{box.h}px" onclick={toggle}>
         {#each layers as layer (layer)}
-          <div class="layer" style:transform={placed(layer.look)} style:opacity={layer.look.opacity}>
+          <div
+            class="layer"
+            style:transform={placed(layer.look)}
+            style:opacity={layer.look.opacity * layer.fade}
+            style:visibility={editing?.track === layer.track && layer.mode === 'text' ? 'hidden' : null}
+          >
             {#each [0, 1] as i (i)}
               <!-- svelte-ignore a11y_media_has_caption -->
               <video
@@ -625,6 +722,16 @@
             {/each}
             {#if layer.mode === 'still'}
               <img src={layer.still} alt="" draggable="false" />
+            {:else if layer.mode === 'text' && layer.text}
+              <!-- At its own size in the frame, around the frame's middle (the layer moves and scales it). -->
+              <img
+                class="text-art"
+                src={layer.text.url}
+                alt=""
+                draggable="false"
+                style:width="{(layer.text.width / s.format.width) * 100}%"
+                style:height="{(layer.text.height / s.format.height) * 100}%"
+              />
             {/if}
           </div>
         {/each}
@@ -648,12 +755,29 @@
             onpointerup={ondrop}
             onpointercancel={ondrop}
             onclick={(e) => e.stopPropagation()}
-            title="Drag to move it; drag a corner to resize it"
+            {ondblclick}
+            class:typing={!!editing}
+            title={handle.text ? 'Drag to move it; drag a corner to resize it; double-click to type' : 'Drag to move it; drag a corner to resize it'}
           >
             {#each ['nw', 'ne', 'sw', 'se'] as corner (corner)}
               <span class="corner {corner}"></span>
             {/each}
           </div>
+          {#if editing && handle.text}
+            <textarea
+              class="type-on"
+              style="{fieldStyle(handle.text, handle.look.scale)};left:{handle.left + handle.w / 2}px;top:{handle.top + handle.h / 2}px"
+              value={handle.text.content}
+              use:focusField
+              oninput={ontype}
+              onkeydown={onfieldkey}
+              onblur={endTyping}
+              onclick={(e) => e.stopPropagation()}
+              onpointerdown={(e) => e.stopPropagation()}
+              spellcheck="false"
+              aria-label="Text"
+            ></textarea>
+          {/if}
         {/if}
       </div>
 
@@ -795,8 +919,34 @@
     object-fit: contain;
     display: block;
   }
+  img.text-art {
+    inset: auto;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    object-fit: fill;
+  }
   video {
     visibility: hidden;
+  }
+  .box.typing {
+    display: none;
+  }
+  /* Typing on a text: the words in their own font and colour, where they show. */
+  .type-on {
+    position: absolute;
+    transform: translate(-50%, -50%);
+    min-width: 2ch;
+    max-width: 96%;
+    margin: 0;
+    border: 0;
+    outline: 1.5px dashed var(--select);
+    outline-offset: 4px;
+    resize: none;
+    overflow: hidden;
+    white-space: pre;
+    field-sizing: content;
+    caret-color: currentColor;
   }
   video.front {
     visibility: visible;

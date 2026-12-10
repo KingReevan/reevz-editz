@@ -9,14 +9,15 @@
   // clip in a box, drag a clip to move it, along and onto other tracks (above the top one makes a
   // new track; hold Ctrl to re-order instead), click a gap to select it, and drag a clip's edge to
   // trim it (with the selected clips whose edges line up). The trim tool's edges ripple; the blade
-  // cuts a clip where you click, or every track with Shift. Files dragged from the media pool land
-  // where they are dropped.
+  // cuts a clip where you click, or every track with Shift. Files dragged from the media pool, and
+  // text styles dragged from the Text card, land where they are dropped.
   //
   // The canvases are redrawn only when the edit or the view changes; the playhead and guide lines
   // are separate elements, so playing is cheap.
   import { untrack } from 'svelte';
   import { clamp, clock, clockTenths, timecode } from '$lib/core/format';
   import Icon from '$lib/ui/Icon.svelte';
+  import { firstLine, type TextStyle } from './text';
   import * as tl from './timeline';
   import type { Clip, Edge, Kind, Track } from './timeline';
   import type { DropSpot, EditVideoState, Media, Snapshot } from './state.svelte';
@@ -213,11 +214,12 @@
     };
   });
 
-  // A file dragged from the media pool: show where it would land while the pointer is over the tracks.
+  // A file dragged from the media pool, or a style from the Text card: show where it would land
+  // while the pointer is over the tracks.
   $effect(() => {
     const id = s.dragging;
-    if (id === null) return;
-    const m = s.mediaOf(id);
+    if (id === null && s.draggingText === null) return;
+    const m = id === null ? undefined : s.mediaOf(id);
     const kind: Kind = m?.info.kind === 'audio' ? 'audio' : 'video';
     const move = (e: PointerEvent) => {
       const spot = spotAt(e.clientX, e.clientY, kind);
@@ -415,10 +417,11 @@
     // Where a file dragged from the media pool would land (red on a locked track: it can't)
     const spot = s.dropSpot;
     const dropped = s.dragging !== null ? s.mediaOf(s.dragging) : undefined;
-    if (spot && dropped) {
+    const text = s.draggingText !== null;
+    if (spot && (dropped || text)) {
       const x0 = s.xOf(spot.frame / fps);
-      const x1 = s.xOf((spot.frame + s.placedLength(dropped)) / fps);
-      const { tracks, blocked } = s.dropTarget(dropped.id, spot);
+      const x1 = s.xOf((spot.frame + (dropped ? s.placedLength(dropped) : s.textLength)) / fps);
+      const { tracks, blocked } = dropped ? s.dropTarget(dropped.id, spot) : s.textTarget(spot);
       const ink = color(blocked ? '--danger' : '--accent');
       for (const track of blocked ? [blocked] : tracks) {
         const { y, h } = rowOf(track);
@@ -461,6 +464,7 @@
     const { y, h } = row;
     const w = x1 - x0;
     const still = m?.info.kind === 'image';
+    if (clip.text) return drawText(g, color, font, clip, clip.text, row, x0, x1, selected);
     g.save();
     g.beginPath();
     g.roundRect(x0 + 0.5, y, Math.max(1, w - 1), h, 5);
@@ -492,6 +496,59 @@
     if (h > 20) label(g, font, clip, m, x0, x1, y + 4);
     g.restore();
     outline(g, color, x0, x1, y, h, selected, still ? '--clip-still-line' : '--clip-video-line');
+  }
+
+  /** A text clip: its own colour, a "T" and its words, and a shade at each end that fades. */
+  function drawText(
+    g: CanvasRenderingContext2D,
+    color: (n: string) => string,
+    font: string,
+    clip: Clip,
+    text: TextStyle,
+    row: Row,
+    x0: number,
+    x1: number,
+    selected: boolean,
+  ) {
+    const { y, h } = row;
+    const w = x1 - x0;
+    g.save();
+    g.beginPath();
+    g.roundRect(x0 + 0.5, y, Math.max(1, w - 1), h, 5);
+    g.clip();
+    g.fillStyle = color('--clip-text');
+    g.fillRect(x0, y, w, h);
+    // The fades, as shades darkest at the clip's ends.
+    for (const [secs, at, dir] of [
+      [text.fadeIn, x0, 1],
+      [text.fadeOut, x1, -1],
+    ] as const) {
+      const fw = Math.min(w / 2, secs * s.zoom);
+      if (fw < 2) continue;
+      const shade = g.createLinearGradient(at, 0, at + dir * fw, 0);
+      shade.addColorStop(0, 'rgb(0 0 0 / 0.28)');
+      shade.addColorStop(1, 'rgb(0 0 0 / 0)');
+      g.fillStyle = shade;
+      g.fillRect(Math.min(at, at + dir * fw), y, fw, h);
+    }
+    if (h > 14) {
+      const lx = Math.max(x0, 0) + 7;
+      const room = Math.min(x1, width) - lx - 8;
+      const mid = y + Math.min(h / 2, 12);
+      g.fillStyle = color('--ink');
+      g.textAlign = 'left';
+      g.textBaseline = 'middle';
+      if (room > 12) {
+        g.font = `800 12px ${font}`;
+        g.fillText('T', lx, mid);
+      }
+      g.font = `600 11.5px ${font}`;
+      const words = room > 30 ? shorten(g, firstLine(text), room - 14) : '';
+      if (words) g.fillText(words, lx + 13, mid);
+      g.textBaseline = 'alphabetic';
+    }
+    g.restore();
+    outline(g, color, x0, x1, y, h, selected, '--clip-text-line');
   }
 
   function drawSound(

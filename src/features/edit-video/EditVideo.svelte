@@ -7,9 +7,11 @@
   import ExportPanel from './ExportPanel.svelte';
   import InspectorPanel from './InspectorPanel.svelte';
   import MediaPanel from './MediaPanel.svelte';
+  import TextPanel from './TextPanel.svelte';
   import Timeline from './Timeline.svelte';
   import Viewer from './Viewer.svelte';
   import { EditVideoState } from './state.svelte';
+  import { loadTextFonts } from './textArt';
 
   let { active }: FeatureProps = $props();
 
@@ -36,6 +38,9 @@
   function spotFor(paths: string[], at: Point) {
     return timeline?.spotAt(at.x, at.y, fileGroup(paths[0]) === 'audio' ? 'audio' : 'video') ?? null;
   }
+
+  // Text drawn before its font has loaded is drawn again once it has.
+  loadTextFonts().then(() => s.fontsReady++);
 
   // Leaving the screen pauses playback.
   $effect(() => {
@@ -179,6 +184,7 @@
 
   <aside class="side">
     <MediaPanel {s} onimport={pick} />
+    <TextPanel {s} />
     <InspectorPanel {s} />
     <ExportPanel {s} onBeforeExport={() => viewer?.stop()} />
   </aside>
