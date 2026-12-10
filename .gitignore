@@ -13,3 +13,4 @@ Thumbs.db
 
 # Pinpoint review files
 .pinpoint/
+/.env

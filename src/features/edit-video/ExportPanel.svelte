@@ -38,7 +38,15 @@
     message = null;
     stage = 'Starting';
     progress = 0;
-    const running = startExport(s.exportRequest(outputPath), (e) => {
+    // Draws the text clips' pictures first (a moment).
+    let request;
+    try {
+      request = await s.exportRequest(outputPath);
+    } catch (e) {
+      message = { text: errorMessage(e), tone: 'error' };
+      return;
+    }
+    const running = startExport(request, (e) => {
       if (e.type === 'stage') stage = e.label;
       else progress = e.value;
     });

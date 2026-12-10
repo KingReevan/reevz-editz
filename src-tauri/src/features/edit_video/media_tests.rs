@@ -89,6 +89,7 @@ fn layers(sources: &[&PathBuf], out: &PathBuf, video: Vec<Vec<Piece>>, audio: Ve
     ExportRequest {
         output_path: s(out).into(),
         sources: sources.iter().map(|p| s(p).to_owned()).collect(),
+        texts: Vec::new(),
         width: 0,
         height: 0,
         fps: 0.0,

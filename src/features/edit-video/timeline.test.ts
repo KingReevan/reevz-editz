@@ -31,6 +31,7 @@ import {
   type Clip,
   type Ids,
 } from './timeline.ts';
+import { PRESETS, TEXT_SOURCE } from './text.ts';
 
 /** A fresh id maker: clips from 100. */
 const ids = (): Ids => {
@@ -306,6 +307,35 @@ test('a picture can be made as long as wanted', () => {
   assert.deepEqual(layout(trim([still], [{ id: 1, side: 'start' }], -50, false, forever).clips, 'V2'), ['0:-30-150']);
   // A video can't.
   assert.equal(trim([still], [{ id: 1, side: 'start' }], -50, false, upTo(1000)).delta, 0);
+});
+
+test('text clips are placed, split, trimmed, moved and restyled like pictures', () => {
+  const style = PRESETS[1].style;
+  const text: Clip = { id: 5, track: 'V2', source: TEXT_SOURCE, start: 0, end: 150, at: 30, look: PRESETS[1].look, text: style };
+  const forever = () => [-Infinity, Infinity] as const;
+  // Put over a video, it covers only its own track.
+  const list = place(pairs([0, 300]), [text], ids());
+  assert.deepEqual(layout(list, 'V2'), ['30:0-150']);
+  assert.deepEqual(layout(list), ['0:0-300']);
+  // Both halves of a cut keep the words and the look.
+  const cut = splitAt(list, 100, [5], ids())!;
+  const halves = cut.filter((c) => c.track === 'V2');
+  assert.deepEqual(layout(cut, 'V2'), ['30:0-70', '100:70-150']);
+  assert.ok(halves.every((c) => c.text === style && lookOf(c).y === PRESETS[1].look.y));
+  // Any length, as a picture.
+  assert.deepEqual(layout(trim(list, [{ id: 5, side: 'end' }], 600, false, forever).clips, 'V2'), ['30:0-750']);
+  // Moved up a track, it stays text.
+  const moved = moveOver(list, [5], 0, ids(), () => 'V3').clips;
+  assert.equal(moved.find((c) => c.id === 5)?.text, style);
+  // Restyling changes text clips' words and style, and leaves other clips alone.
+  const restyled = restyle(list, [1, 5], { text: { content: 'Hello', bold: false }, look: { x: 0.1 } });
+  const changed = restyled.find((c) => c.id === 5)!;
+  assert.equal(changed.text?.content, 'Hello');
+  assert.equal(changed.text?.bold, false);
+  assert.equal(changed.text?.font, style.font);
+  assert.equal(lookOf(changed).x, 0.1);
+  assert.equal(restyled.find((c) => c.id === 1)?.text, undefined);
+  assert.equal(style.content, 'Your name\nWhat this is about');
 });
 
 test('finds what to snap to', () => {

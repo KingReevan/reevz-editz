@@ -10,6 +10,10 @@
 // selects just that one. What is selected is what gets deleted, moved, swapped, trimmed (where
 // edges line up) or restyled, so selecting a picture and its sound works on both.
 //
+// Text clips (titles, lower thirds, captions, callouts) come from the Text card rather than the
+// media pool. They sit on video tracks like still pictures, carrying their words and style
+// (see text.ts), and are edited like any other clip.
+//
 // Each track can be hidden (pictures) or muted (sound), and locked. A locked track's clips can't
 // be selected, so nothing that works on the selection touches them, and the edits that reach
 // across tracks (splitting every track, deleting In to Out, closing a gap, putting files on the
@@ -27,8 +31,10 @@ import {
   type Waveform,
 } from '$lib/core/media';
 import type { ExportRequest, Piece } from './api';
+import { presetOf, sameText, TEXT_SOURCE, withStyle, type PresetName, type TextStyle } from './text';
+import { base64Of, fitOf, loadTextFonts, textPicture } from './textArt';
 import * as tl from './timeline';
-import type { Clip, Gap, Ids, Kind, Look, Track } from './timeline';
+import type { Clip, Gap, Ids, Kind, Track } from './timeline';
 
 /** Frame rate and size of an edit that has no video to take them from (as in Rust's plan.rs). */
 const DEFAULT_FORMAT: Format = { width: 1920, height: 1080, fps: 30 };
@@ -137,8 +143,12 @@ export class EditVideoState {
   // Dragging a file from the media pool
   /** The file being dragged, once it has moved. */
   dragging = $state<number | null>(null);
+  /** A ready style being dragged from the Text card, once it has moved. */
+  draggingText = $state<PresetName | null>(null);
   /** Where it would land on the timeline (set by the timeline while the pointer is over it). */
   dropSpot = $state.raw<DropSpot | null>(null);
+  /** Goes up once the text fonts have loaded, so text drawn before then is drawn again. */
+  fontsReady = $state(0);
 
   // View
   /** Width of the visible part of the timeline, in pixels. */
@@ -239,13 +249,18 @@ export class EditVideoState {
     return this.mediaOf(c.source)?.info.kind === 'image';
   }
 
+  /** How long a text clip is when first put on the timeline, in frames: as long as a still picture. */
+  get textLength() {
+    return Math.round(STILL_SECONDS * this.fps);
+  }
+
   /** Frames in a file at the edit's rate; endless for a still picture. */
   lengthOf(m: Media) {
     if (m.info.kind === 'image') return Infinity;
     return Math.max(1, Math.round(m.info.duration * this.fps));
   }
 
-  /** How far each clip's edges can go: all of its file, or any length of a picture. */
+  /** How far each clip's edges can go: all of its file, or any length of a picture or text. */
   readonly bounds: tl.Bounds = (c) => {
     const m = this.mediaOf(c.source);
     return !m || m.info.kind === 'image' ? [-Infinity, Infinity] : [0, this.lengthOf(m)];
@@ -277,31 +292,54 @@ export class EditVideoState {
     return this.clips.filter((c) => this.selected.includes(c.id) && tl.kindOf(c.track) === 'video');
   }
 
+  /** The selected text clips. */
+  get selectedTexts(): Clip[] {
+    return this.clips.filter((c) => this.selected.includes(c.id) && !!c.text);
+  }
+
   /** The selected clips on sound tracks. */
   get selectedSounds(): Clip[] {
     return this.clips.filter((c) => this.selected.includes(c.id) && tl.kindOf(c.track) === 'audio');
   }
 
-  /** The export as the Rust side reads it: every track that shows or is heard, in seconds. */
-  exportRequest(outputPath: string): ExportRequest {
+  /**
+   * The export as the Rust side reads it: every track that shows or is heard, in seconds. Text
+   * clips go as pictures drawn at the finished video's size (`texts`), which count as sources
+   * after the files.
+   */
+  async exportRequest(outputPath: string): Promise<ExportRequest> {
     const video = this.shownTracks.map((t) => tl.onTrack(this.clips, t));
     const audio = this.heardTracks.map((t) => tl.onTrack(this.clips, t));
-    const used = [...new Set([...video, ...audio].flat().map((c) => c.source))];
+    const used = [...new Set([...video, ...audio].flat().filter((c) => !c.text).map((c) => c.source))];
+    const { width, height } = this.format;
+    const styles = video.flat().flatMap((c) => (c.text ? [c.text] : []));
+    await loadTextFonts(styles);
+    // One picture for each different look of text: the halves of a split clip share theirs.
+    const texts: string[] = [];
+    const pictures = new Map<string, { index: number; w: number; h: number }>();
+    const textOf = (t: TextStyle) => {
+      const picture = textPicture(t, width, height);
+      let entry = pictures.get(picture.url);
+      if (!entry) {
+        entry = { index: used.length + texts.length, w: picture.width, h: picture.height };
+        texts.push(base64Of(picture));
+        pictures.set(picture.url, entry);
+      }
+      return entry;
+    };
     const fps = this.fps;
     const piece = (c: Clip): Piece => {
       const look = tl.lookOf(c);
-      return {
-        source: used.indexOf(c.source),
-        at: c.at / fps,
-        start: c.start / fps,
-        end: c.end / fps,
-        ...look,
-        volume: tl.volumeOf(c),
-      };
+      const base = { at: c.at / fps, start: c.start / fps, end: c.end / fps, ...look, volume: tl.volumeOf(c), fadeIn: 0, fadeOut: 0 };
+      if (!c.text) return { ...base, source: used.indexOf(c.source) };
+      const drawn = textOf(c.text);
+      const scale = fitOf(look.scale, drawn.w, drawn.h, width, height);
+      return { ...base, source: drawn.index, scale, fadeIn: c.text.fadeIn, fadeOut: c.text.fadeOut };
     };
     return {
       outputPath,
       sources: used.map((id) => this.mediaOf(id)!.info.path),
+      texts,
       ...this.format,
       duration: this.duration,
       video: video.map((list) => list.map(piece)),
@@ -382,6 +420,32 @@ export class EditVideoState {
     if (!m) return;
     const adding = this.#placeAll([m], spot.track, spot.frame);
     this.selected = adding.map((c) => c.id);
+  }
+
+  /**
+   * Puts a text clip in ready style `name` on the timeline: at `spot` (a drop from the Text
+   * card), or at the playhead on the lowest video track free there, as + does for a picture.
+   */
+  addText(name: PresetName, spot: DropSpot | null = null) {
+    const preset = presetOf(name);
+    const at = spot ? spot.frame : this.playheadFrame;
+    const length = this.textLength;
+    let track: Track;
+    if (spot) {
+      if (this.isLocked(spot.track)) return this.#tell(`${spot.track} is locked. Unlock it with the padlock on the left to put clips on it.`, 'info');
+      track = spot.track;
+    } else {
+      track = tl.trackName('video', tl.freeTrack(this.clips, 'video', at, at + length, this.tracks.video.length, this.lockedTracks));
+    }
+    const clip: Clip = { id: this.#nextId++, track, source: TEXT_SOURCE, start: 0, end: length, at, look: preset.look, text: preset.style };
+    this.#change({ clips: tl.place(this.clips, [clip], this.ids) });
+    this.selected = [clip.id];
+    if (this.playheadFrame < at || this.playheadFrame >= at + length) this.#playheadTo(at);
+  }
+
+  /** The track a text clip dropped at `spot` lands on, or the locked one that stops it. */
+  textTarget(spot: DropSpot): { tracks: Track[]; blocked: Track | null } {
+    return this.isLocked(spot.track) ? { tracks: [], blocked: spot.track } : { tracks: [spot.track], blocked: null };
   }
 
   /** The tracks file `id` would land on if dropped at `spot`, and a locked one that stops it. */
@@ -671,15 +735,20 @@ export class EditVideoState {
   }
 
   /**
-   * Changes where the selected pictures sit, or how loud the selected sound is. While `done` is
-   * false (a slider or the picture being dragged) it shows at once; the change is recorded for
-   * undo once it is done. `ids` picks other clips than the selected ones.
+   * Changes where the selected pictures sit, how loud the selected sound is, or the words and
+   * style of the selected text. While `done` is false (a slider or the picture being dragged,
+   * words being typed) it shows at once; the change is recorded for undo once it is done. `ids`
+   * picks other clips than the selected ones.
    */
-  adjust(change: { look?: Partial<Look>; volume?: number }, done = true, ids: number[] = this.selected) {
+  adjust(change: tl.Restyle, done = true, ids: number[] = this.selected) {
     ids = ids.filter((id) => !this.#lockedClip(id));
     if (!ids.length) return;
     const before = this.#adjusting ?? this.snapshot();
-    this.clips = tl.restyle(this.clips, ids, change);
+    const text = change.text;
+    this.clips = text
+      ? this.clips.map((c) => (ids.includes(c.id) && c.text ? { ...c, text: withStyle(c.text, text) } : c))
+      : this.clips;
+    this.clips = tl.restyle(this.clips, ids, { ...change, text: undefined });
     this.#adjusting = done ? null : before;
     if (done) this.commitFrom(before);
   }
@@ -903,7 +972,8 @@ function sameClip(a: Clip, b: Clip) {
     p.y === q.y &&
     p.scale === q.scale &&
     p.opacity === q.opacity &&
-    tl.volumeOf(a) === tl.volumeOf(b)
+    tl.volumeOf(a) === tl.volumeOf(b) &&
+    sameText(a.text, b.text)
   );
 }
 

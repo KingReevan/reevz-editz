@@ -41,10 +41,20 @@ pub async fn edit_video_export(
     request: ExportRequest,
     on_event: Channel<JobEvent>,
 ) -> AppResult<ExportResult> {
+    let mut request = request;
     let started = Instant::now();
     let job = jobs.start(&job_id, on_event);
 
     job.stage("Checking your files");
+    // Holds the text clips' pictures, and the filter graph of a long edit (too long for a
+    // command line).
+    let scratch = ScratchDir::new(&format!("edit-video-{job_id}"))?;
+    // The text pictures become files, read like any still picture after the edit's own files.
+    for (file, bytes) in plan::text_files(&request.texts, scratch.path())? {
+        std::fs::write(&file, bytes)?;
+        request.sources.push(file.to_string_lossy().into_owned());
+    }
+    request.texts.clear();
     // Read again here rather than trusting the UI: a file may have changed since.
     let mut sources = Vec::with_capacity(request.sources.len());
     for path in &request.sources {
@@ -52,8 +62,6 @@ pub async fn edit_video_export(
     }
     let output = PathBuf::from(&request.output_path);
     let partial = render::partial_path(&output);
-    // Holds the filter graph of a long edit, which is too long for a command line.
-    let scratch = ScratchDir::new(&format!("edit-video-{job_id}"))?;
     let graph_path = scratch.path().join("graph.txt");
     let target = plan::Target { write_to: &partial, aac_encoder: ffmpeg::aac_encoder().await, graph_path: &graph_path };
     let plan = plan::build(&request, &sources, &target)?;

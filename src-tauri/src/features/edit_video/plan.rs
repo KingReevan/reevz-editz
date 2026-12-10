@@ -23,14 +23,19 @@
 //! kept. A video at another frame rate is cut on the timeline's frames and changed to its rate.
 //! Sound is cut to the sample, with tiny fades at each cut so it doesn't click.
 //!
+//! Text clips come drawn by the UI, as PNG pictures in the request (`texts`), so the export shows
+//! them exactly as the viewer did. They are written to files (see `text_files`) and then are
+//! sources like any still picture, which can also fade in and out.
+//!
 //! Pure: no files are touched, so every case is easy to test.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
 use crate::{
     engine::{
+        png::{base64, png_size},
         probe::{MediaInfo, MediaKind},
         render::{check_output, Step},
     },
@@ -63,6 +68,10 @@ const LONG_GRAPH: usize = 12_000;
 /// AAC at 192 kbps: plenty for YouTube, which re-encodes sound to about 128 kbps.
 const AUDIO_BITRATE: &str = "192k";
 const STEREO_48K: &str = "aformat=sample_rates=48000:channel_layouts=stereo";
+/// Most text pictures one export takes.
+const MAX_TEXTS: usize = 2000;
+/// Longest fade in or out, in seconds.
+const MAX_FADE: f64 = 10.0;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -70,6 +79,10 @@ pub struct ExportRequest {
     pub output_path: String,
     /// The files the edit uses; clips name theirs by its place in this list.
     pub sources: Vec<String>,
+    /// Text clips' pictures, PNG files in base64. Once written to files (`text_files`) they go on
+    /// the end of `sources`, so the first is source number `sources.len()`.
+    #[serde(default)]
+    pub texts: Vec<String>,
     /// Size and frame rate of the finished video. 0 takes them from the first video in `sources`.
     #[serde(default)]
     pub width: u32,
@@ -114,6 +127,11 @@ pub struct Piece {
     /// How loud a sound clip is: 1 as it was recorded.
     #[serde(default = "one")]
     pub volume: f64,
+    /// Seconds a picture takes to fade in from see-through at its start, and out at its end.
+    #[serde(default)]
+    pub fade_in: f64,
+    #[serde(default)]
+    pub fade_out: f64,
 }
 
 fn one() -> f64 {
@@ -124,7 +142,12 @@ impl Piece {
     /// A clip of the first source, plain: fitted in the frame, as loud as recorded.
     #[cfg(test)]
     pub fn new(at: f64, start: f64, end: f64) -> Self {
-        Piece { source: 0, at, start, end, x: 0.0, y: 0.0, scale: 1.0, opacity: 1.0, volume: 1.0 }
+        Piece { source: 0, at, start, end, x: 0.0, y: 0.0, scale: 1.0, opacity: 1.0, volume: 1.0, fade_in: 0.0, fade_out: 0.0 }
+    }
+
+    /// It fades in or out.
+    fn fades(&self) -> bool {
+        self.fade_in > 0.0 || self.fade_out > 0.0
     }
 
     fn length(&self) -> f64 {
@@ -242,6 +265,24 @@ pub fn build(req: &ExportRequest, sources: &[MediaInfo], target: &Target) -> App
     })
 }
 
+/// The request's text pictures as files to write into `dir` before the export reads them: each
+/// one's path and PNG bytes, in order.
+pub fn text_files(texts: &[String], dir: &Path) -> AppResult<Vec<(PathBuf, Vec<u8>)>> {
+    if texts.len() > MAX_TEXTS {
+        return Err(AppError::user("There are too many different texts in the edit to export at once."));
+    }
+    let broken = || AppError::user("A text's picture is broken. Export again.");
+    texts
+        .iter()
+        .enumerate()
+        .map(|(i, text)| {
+            let bytes = base64(text).ok_or_else(broken)?;
+            png_size(&bytes).ok_or_else(broken)?;
+            Ok((dir.join(format!("text-{i}.png")), bytes))
+        })
+        .collect()
+}
+
 /// The size and frame rate asked for, else the first video's, else the usual ones.
 fn format(req: &ExportRequest, sources: &[MediaInfo]) -> Format {
     let first = sources.iter().find(|s| s.kind == MediaKind::Video);
@@ -295,6 +336,13 @@ fn tidy(pieces: &[Piece], sources: &[MediaInfo], frame: f64, picture: bool) -> A
         if end - start < tolerance {
             continue;
         }
+        // Fades longer than the clip share it, as the viewer shows them.
+        let (mut fade_in, mut fade_out) = (finite(p.fade_in).clamp(0.0, MAX_FADE), finite(p.fade_out).clamp(0.0, MAX_FADE));
+        let length = end - start;
+        if fade_in + fade_out > length {
+            let k = length / (fade_in + fade_out);
+            (fade_in, fade_out) = (fade_in * k, fade_out * k);
+        }
         list.push(Piece {
             source: p.source,
             at: finite(p.at).max(0.0),
@@ -302,9 +350,12 @@ fn tidy(pieces: &[Piece], sources: &[MediaInfo], frame: f64, picture: bool) -> A
             end,
             x: finite(p.x).clamp(-10.0, 10.0),
             y: finite(p.y).clamp(-10.0, 10.0),
-            scale: if p.scale.is_finite() { p.scale.clamp(0.01, 20.0) } else { 1.0 },
+            // Text is placed by scaling down from the frame's size, so small scales are fine.
+            scale: if p.scale.is_finite() { p.scale.clamp(0.001, 20.0) } else { 1.0 },
             opacity: if p.opacity.is_finite() { p.opacity.clamp(0.0, 1.0) } else { 1.0 },
             volume: if p.volume.is_finite() { p.volume.clamp(0.0, 4.0) } else { 1.0 },
+            fade_in,
+            fade_out,
         });
     }
     list.sort_by(|a, b| a.at.total_cmp(&b.at));
@@ -314,10 +365,13 @@ fn tidy(pieces: &[Piece], sources: &[MediaInfo], frame: f64, picture: bool) -> A
             Some(prev) if p.at < prev.finish() - tolerance => {
                 return Err(AppError::user("Two clips on one track overlap. Undo the last change and export again."))
             }
-            // One clip, so the sound doesn't dip where it was split.
+            // One clip, so the sound doesn't dip where it was split. Clips that fade stay apart:
+            // each fades at its own ends.
             Some(prev)
                 if p.source == prev.source
                     && p.same_look(prev)
+                    && !p.fades()
+                    && !prev.fades()
                     && p.at - prev.finish() < tolerance
                     && (p.start - prev.end).abs() < tolerance =>
             {
@@ -517,7 +571,7 @@ fn pictures(g: &mut Graph, video: &[Vec<Piece>], duration: f64) {
 
     // The bottom track can be built without see-through parts when every clip on it is a plain
     // video: it's quicker, and nothing needs laying over black.
-    let opaque = shown[0].iter().all(|(p, _)| p.plain() && g.sources[p.source].kind == MediaKind::Video);
+    let opaque = shown[0].iter().all(|(p, _)| p.plain() && !p.fades() && g.sources[p.source].kind == MediaKind::Video);
     let layers = shown.len() - usize::from(opaque);
     let video_openings: usize = shown
         .iter()
@@ -646,6 +700,13 @@ fn picture_filter(g: &Graph, p: &Piece, at: &Place, seek: f64, opaque: bool) -> 
     f.push_str(",format=yuva420p");
     if p.opacity < 1.0 {
         f.push_str(&format!(",lut=a=val*{}", num(p.opacity)));
+    }
+    // Fading in and out: from see-through, and back (its time counts from its first frame).
+    if p.fade_in > 0.0 {
+        f.push_str(&format!(",fade=t=in:st=0:d={}:alpha=1", num(p.fade_in)));
+    }
+    if p.fade_out > 0.0 {
+        f.push_str(&format!(",fade=t=out:st={}:d={}:alpha=1", num(p.length() - p.fade_out), num(p.fade_out)));
     }
     if let Some((cw, ch, cx, cy)) = at.crop {
         f.push_str(&format!(",crop={cw}:{ch}:{cx}:{cy}"));
@@ -839,6 +900,7 @@ mod tests {
         ExportRequest {
             output_path: "out.mp4".into(),
             sources: sources.iter().map(|s| s.path.clone()).collect(),
+            texts: Vec::new(),
             width: 0,
             height: 0,
             fps: 0.0,
@@ -1212,6 +1274,99 @@ mod tests {
         // A song on a picture track, or a picture on a sound track, is left out.
         let p = plan_of(&request(&[&music], vec![Piece::new(0.0, 0.0, 4.0)], vec![Piece::new(0.0, 0.0, 4.0)]), &[&music]).unwrap();
         assert!(p.video.is_empty());
+    }
+
+    /// A text clip's picture, `w`×`h`, as the export reads it once written to a file.
+    fn text_picture(w: u32, h: u32) -> MediaInfo {
+        picture("text-0.png", w, h)
+    }
+
+    /// A text clip from 1 s to 4 s at its own size (the UI scales it down from fitting the
+    /// frame), fading in and out over `fade` seconds.
+    fn text_clip(source: usize, fade: f64) -> Piece {
+        with(Piece::new(1.0, 0.0, 3.0), |p| {
+            p.source = source;
+            // 400×100 fitted in 1920×1080 is 1920 wide: 400/1920 of that is its own size.
+            p.scale = 400.0 / 1920.0;
+            p.y = 0.3;
+            p.fade_in = fade;
+            p.fade_out = fade;
+        })
+    }
+
+    #[test]
+    fn text_is_laid_over_the_video_and_fades() {
+        let source = video(10.0, Some(30.0), true);
+        let text = text_picture(400, 100);
+        let req = layered(&[&source, &text], vec![back_to_back(&[(0.0, 5.0)]), vec![text_clip(1, 0.5)]], vec![]);
+        let p = plan_of(&req, &[&source, &text]).unwrap();
+        let args = p.steps[0].args.join(" ");
+        assert!(args.contains("-loop 1 -framerate 30 -t 3.066667 -i text-0.png"), "{args}");
+        let g = graph(&p);
+        // At its own size, 400×100, centred across and 30% of the height below the middle.
+        assert!(
+            g.contains("[1:v:0]trim=end_frame=90,setpts=PTS-STARTPTS,scale=400:100,setsar=1,format=yuva420p,fade=t=in:st=0:d=0.500000:alpha=1,fade=t=out:st=2.500000:d=0.500000:alpha=1,pad=1920:1080:760:814:color=black@0[v1_0]"),
+            "{g}"
+        );
+        assert!(g.contains("[vt0][vt1]overlay=eof_action=pass:enable='between(t,0.983333,3.983333)',format=yuv420p[vout]"), "{g}");
+    }
+
+    #[test]
+    fn text_alone_shows_over_black() {
+        let text = text_picture(400, 100);
+        let req = layered(&[&text], vec![vec![text_clip(0, 0.0)]], vec![]);
+        let p = plan_of(&req, &[&text]).unwrap();
+        assert_eq!(p.duration, 4.0);
+        let g = graph(&p);
+        assert!(g.contains("color=c=black:s=1920x1080:r=30,trim=end_frame=120,setsar=1[vbase]"), "{g}");
+        assert!(!g.contains("fade=t="), "{g}");
+        assert!(g.contains("[vbase][vt0]overlay"), "{g}");
+    }
+
+    #[test]
+    fn split_text_that_fades_stays_two_clips() {
+        let source = video(10.0, Some(30.0), false);
+        let text = text_picture(400, 100);
+        let halves = |fade: f64| {
+            let first = with(text_clip(1, fade), |p| p.end = 1.5);
+            let second = with(text_clip(1, fade), |p| {
+                p.at = 2.5;
+                p.start = 1.5;
+            });
+            layered(&[&source, &text], vec![back_to_back(&[(0.0, 5.0)]), vec![first, second]], vec![])
+        };
+        // Each half fades at its own ends, as in the viewer.
+        let p = plan_of(&halves(0.3), &[&source, &text]).unwrap();
+        assert_eq!(p.video[1].len(), 2);
+        // Without fades, they are one clip again.
+        let p = plan_of(&halves(0.0), &[&source, &text]).unwrap();
+        assert_eq!(p.video[1].len(), 1);
+    }
+
+    #[test]
+    fn fades_longer_than_the_clip_share_it() {
+        let source = video(10.0, Some(30.0), false);
+        let text = text_picture(400, 100);
+        let long = with(text_clip(1, 0.0), |p| {
+            p.fade_in = 3.0;
+            p.fade_out = 1.0;
+        });
+        let req = layered(&[&source, &text], vec![back_to_back(&[(0.0, 5.0)]), vec![long]], vec![]);
+        let p = plan_of(&req, &[&source, &text]).unwrap();
+        assert_eq!((p.video[1][0].fade_in, p.video[1][0].fade_out), (2.25, 0.75));
+        assert!(graph(&p).contains("fade=t=out:st=2.250000:d=0.750000:alpha=1"), "{}", graph(&p));
+    }
+
+    #[test]
+    fn text_pictures_become_files() {
+        use crate::engine::png::{encode, png_header};
+        let files = text_files(&[png_header(400, 100), png_header(10, 10)], Path::new("scratch")).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[1].0, Path::new("scratch").join("text-1.png"));
+        assert_eq!(files[0].1[..8], b"\x89PNG\r\n\x1a\n"[..]);
+        assert!(text_files(&["not base64!".into()], Path::new("scratch")).is_err());
+        assert!(text_files(&[encode(b"GIF89a, not a PNG at all")], Path::new("scratch")).is_err());
+        assert!(text_files(&[], Path::new("scratch")).unwrap().is_empty());
     }
 
     #[test]

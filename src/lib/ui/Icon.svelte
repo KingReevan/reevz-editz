@@ -64,6 +64,12 @@
     hash: 'M4 9h16 M4 15h16 M10 3 8 21 M16 3l-2 18',
     keyboard:
       'M4 6h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z M6 10h.01 M10 10h.01 M14 10h.01 M18 10h.01 M8 14h8',
+    type: 'M4 7V5h16v2 M12 5v14 M9 19h6',
+    bold: 'M7 5h6a3.5 3.5 0 0 1 0 7H7z M7 12h7a3.5 3.5 0 0 1 0 7H7z',
+    italic: 'M10 5h8 M6 19h8 M14 5l-4 14',
+    alignLeft: 'M4 6h16 M4 10h10 M4 14h16 M4 18h10',
+    alignCenter: 'M4 6h16 M7 10h10 M4 14h16 M7 18h10',
+    alignRight: 'M4 6h16 M10 10h10 M4 14h16 M10 18h10',
   } as const;
 
   const FILLED = new Set<IconName>(['play', 'pause']);
