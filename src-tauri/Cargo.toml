@@ -20,7 +20,17 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 # Runs FFmpeg without blocking the UI, streams its progress and stops it on cancel.
-tokio = { version = "1", features = ["process", "io-util", "sync", "macros", "rt"] }
+tokio = { version = "1", features = ["process", "io-util", "sync", "macros", "rt", "time", "net"] }
+# The assistant: requests to the Claude API, made here so the API key never reaches the UI.
+reqwest = "0.12"
+# Keeps the assistant's API key in Windows Credential Manager.
+keyring = { version = "3", features = ["windows-native"] }
+# The small local server that offers the editor's tools to Claude Code (MCP over HTTP), and the
+# random password that keeps other programs out of it.
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+getrandom = "0.3"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["time"] }

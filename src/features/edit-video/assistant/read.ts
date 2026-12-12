@@ -1,0 +1,212 @@
+// How the assistant reads the edit: the timeline written out as text, which pictures show at a
+// moment, and where a moment of a file is on the timeline. Plain functions on plain data, so
+// they are quick to test (read.test.ts).
+//
+// Claude works in seconds; the edit counts whole frames. Seconds are written with up to three
+// decimals, and the seconds Claude gives back are rounded to the nearest frame (`frameAt`).
+import * as tl from '../timeline.ts';
+import type { Clip, Look, Track } from '../timeline.ts';
+
+export interface FileInfo {
+  id: number;
+  name: string;
+  kind: 'video' | 'image' | 'audio';
+  /** Seconds; 0 for a picture. */
+  duration: number;
+  width: number;
+  height: number;
+  fps: number | null;
+  hasAudio: boolean;
+}
+
+export interface TrackSwitches {
+  readonly off: boolean;
+  readonly locked: boolean;
+}
+
+/** Everything about the edit the assistant reads. */
+export interface EditView {
+  format: { width: number; height: number; fps: number };
+  clips: readonly Clip[];
+  tracks: { video: readonly TrackSwitches[]; audio: readonly TrackSwitches[] };
+  files: readonly FileInfo[];
+  /** Seconds. */
+  playhead: number;
+  selected: readonly number[];
+  /** Timeline frames. */
+  markIn: number | null;
+  markOut: number | null;
+}
+
+/** Seconds as Claude reads them: "12", "12.5", "12.033". */
+export function num(seconds: number): string {
+  const r = Math.round(seconds * 1000) / 1000;
+  return String(Object.is(r, -0) ? 0 : r);
+}
+
+/** Timeline or source frame `f` in seconds, as text. */
+export const secs = (f: number, fps: number) => num(f / fps);
+
+/** The frame nearest second `t`. */
+export const frameAt = (t: number, fps: number) => Math.round(t * fps);
+
+/** The most clips written out; longer edits are summed up after that. */
+const MAX_LISTED = 400;
+
+/** The edit as text: format, tracks and their clips, files, playhead, selection and marks. */
+export function describe(v: EditView): string {
+  const { fps, width, height } = v.format;
+  const total = tl.totalLength(v.clips);
+  const lines: string[] = [];
+  lines.push(`Format: ${width}×${height} at ${num(fps)} fps (one frame is ${num(1 / fps)} s). Length: ${secs(total, fps)} s.`);
+  const marks = v.markIn !== null && v.markOut !== null ? `${secs(Math.min(v.markIn, v.markOut), fps)}–${secs(Math.max(v.markIn, v.markOut) + 1, fps)} s` : 'none';
+  lines.push(`Playhead: ${num(v.playhead)} s. Selected clips: ${v.selected.length ? v.selected.join(', ') : 'none'}. In/Out marks: ${marks}.`);
+  lines.push('');
+  lines.push('Tracks (times are timeline seconds; "from" is the part of the file shown). V1 is the bottom picture and higher V tracks are drawn over it; every A track is heard:');
+
+  let listed = 0;
+  const trackLines = (kind: 'video' | 'audio', switches: readonly TrackSwitches[]) => {
+    switches.forEach((sw, i) => {
+      const track = tl.trackName(kind, i + 1);
+      const flags = [sw.off ? (kind === 'video' ? 'hidden' : 'muted') : '', sw.locked ? 'locked, so you cannot change it' : ''].filter(Boolean);
+      const clips = tl.onTrack(v.clips, track);
+      lines.push(`${track}${flags.length ? ` (${flags.join(', ')})` : ''}:${clips.length ? '' : ' empty'}`);
+      let end = 0;
+      for (const c of clips) {
+        if (listed >= MAX_LISTED) {
+          lines.push(`  … ${clips.length} clips on this track in all`);
+          break;
+        }
+        if (c.at > end) lines.push(`  gap ${secs(end, fps)}–${secs(c.at, fps)}`);
+        lines.push(`  ${clipLine(c, v)}`);
+        end = tl.clipEnd(c);
+        listed++;
+      }
+    });
+  };
+  trackLines('video', v.tracks.video);
+  trackLines('audio', v.tracks.audio);
+
+  lines.push('');
+  lines.push(`Files (media) you can put on the timeline:${v.files.length ? '' : ' none yet'}`);
+  for (const f of v.files) lines.push(`  ${fileLine(f)}`);
+  return lines.join('\n');
+}
+
+function clipLine(c: Clip, v: EditView): string {
+  const { fps } = v.format;
+  const file = v.files.find((f) => f.id === c.source);
+  const name = file ? `"${file.name}" (media ${file.id})` : `media ${c.source}`;
+  const where = `${secs(c.at, fps)}–${secs(tl.clipEnd(c), fps)}`;
+  const from = file?.kind === 'image' ? 'still picture' : `from ${secs(c.start, fps)}–${secs(c.end, fps)}`;
+  const extra: string[] = [];
+  if (tl.kindOf(c.track) === 'video') {
+    const look = tl.lookOf(c);
+    if (!tl.isPlain(look)) extra.push(lookText(look));
+  } else if (tl.volumeOf(c) !== 1) {
+    extra.push(`volume ${num(tl.volumeOf(c))}`);
+  }
+  return `clip ${c.id}: ${where} ← ${name} ${from}${extra.length ? `; ${extra.join('; ')}` : ''}`;
+}
+
+export function lookText(look: Look): string {
+  return `placed x ${num(look.x)}, y ${num(look.y)}, scale ${num(look.scale)}, opacity ${num(look.opacity)}`;
+}
+
+export function fileLine(f: FileInfo): string {
+  if (f.kind === 'image') return `media ${f.id}: "${f.name}", picture ${f.width}×${f.height}`;
+  if (f.kind === 'audio') return `media ${f.id}: "${f.name}", sound only, ${num(f.duration)} s`;
+  return `media ${f.id}: "${f.name}", video ${f.width}×${f.height}${f.fps ? ` ${num(f.fps)} fps` : ''}, ${num(f.duration)} s, ${f.hasAudio ? 'with sound' : 'no sound'}`;
+}
+
+/** A picture showing at a moment of the edit. */
+export interface Layer {
+  clip: Clip;
+  file: FileInfo;
+  /** Seconds into the file (0 for a still picture). */
+  seconds: number;
+  look: Look;
+}
+
+/** What shows at timeline frame `f`, bottom layer first: one clip from each picture track that isn't hidden. */
+export function layersAt(v: EditView, f: number): Layer[] {
+  const out: Layer[] = [];
+  v.tracks.video.forEach((sw, i) => {
+    if (sw.off) return;
+    const clip = tl.clipAt(v.clips, tl.trackName('video', i + 1), f);
+    const file = clip && v.files.find((x) => x.id === clip.source);
+    if (!clip || !file) return;
+    const seconds = file.kind === 'image' ? 0 : (clip.start + (f - clip.at)) / v.format.fps;
+    out.push({ clip, file, seconds, look: tl.lookOf(clip) });
+  });
+  return out;
+}
+
+/** Where part of a file shows on the timeline. */
+export interface Placement {
+  clip: number;
+  track: Track;
+  /** Timeline seconds. */
+  from: number;
+  to: number;
+}
+
+/**
+ * Where seconds `from`–`to` of file `file` are on the timeline: once for each clip that shows (or
+ * plays) any of them. `kind` keeps to picture or sound clips.
+ */
+export function onTimeline(v: EditView, file: number, from: number, to: number, kind?: 'video' | 'audio'): Placement[] {
+  const fps = v.format.fps;
+  const a = from * fps;
+  const b = Math.max(to, from) * fps;
+  const out: Placement[] = [];
+  for (const c of v.clips) {
+    if (c.source !== file || (kind && tl.kindOf(c.track) !== kind)) continue;
+    const lo = Math.max(a, c.start);
+    const hi = Math.min(b, c.end);
+    if (hi < lo || (hi === lo && !(a === b && a >= c.start && a < c.end))) continue;
+    out.push({ clip: c.id, track: c.track, from: (c.at + lo - c.start) / fps, to: (c.at + hi - c.start) / fps });
+  }
+  return out.sort((x, y) => x.from - y.from);
+}
+
+/** `p` as text: "timeline 12–14.5 s (clip 3, A1)" (or "timeline 12 s" for a moment), or that it isn't on the timeline. */
+export function placementText(p: readonly Placement[]): string {
+  if (!p.length) return 'not on the timeline';
+  return p
+    .map((x) => `timeline ${num(x.from) === num(x.to) ? num(x.from) : `${num(x.from)}–${num(x.to)}`} s (clip ${x.clip}, ${x.track})`)
+    .join('; ');
+}
+
+export interface Word {
+  start: number;
+  end: number;
+  text: string;
+}
+
+export interface Phrase extends Word {
+  words: Word[];
+}
+
+/** Words grouped into phrases: a phrase ends at . ? !, at a pause of `gap` seconds, or after `most` words. */
+export function phrases(words: readonly Word[], gap = 0.7, most = 18): Phrase[] {
+  const out: Phrase[] = [];
+  let current: Phrase | null = null;
+  for (const w of words) {
+    if (current && (w.start - current.end > gap || current.words.length >= most)) {
+      out.push(current);
+      current = null;
+    }
+    if (!current) {
+      current = { ...w, words: [w] };
+    } else {
+      current = { start: current.start, end: Math.max(current.end, w.end), text: `${current.text} ${w.text}`, words: [...current.words, w] };
+    }
+    if (/[.?!…]["')\]]*$/.test(w.text)) {
+      out.push(current);
+      current = null;
+    }
+  }
+  if (current) out.push(current);
+  return out;
+}

@@ -8,6 +8,8 @@
     "types": ["svelte", "vite/client"],
     "strict": true,
     "noEmit": true,
+    // Modules tested in Node import each other as `./x.ts`, as Node needs.
+    "allowImportingTsExtensions": true,
     "skipLibCheck": true,
     "resolveJsonModule": true,
     "isolatedModules": true,

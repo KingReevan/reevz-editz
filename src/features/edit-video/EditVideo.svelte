@@ -1,8 +1,11 @@
 <script lang="ts">
   // Edit video: the screen. Layout, importing files and keyboard shortcuts; the rules live in
   // state.svelte.ts and timeline.ts.
+  import AssistantPanel from '$lib/agent/AssistantPanel.svelte';
+  import { AssistantSession } from '$lib/agent/session.svelte';
   import { AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, fileGroup, onFileDrop, pickFiles, type Point } from '$lib/core/files';
   import Icon from '$lib/ui/Icon.svelte';
+  import { openSettings } from '../../settings/open';
   import type { FeatureProps } from '../types';
   import ExportPanel from './ExportPanel.svelte';
   import InspectorPanel from './InspectorPanel.svelte';
@@ -10,12 +13,40 @@
   import Timeline from './Timeline.svelte';
   import Viewer from './Viewer.svelte';
   import { EditVideoState } from './state.svelte';
+  import { SYSTEM_PROMPT, contextText } from './assistant/prompt';
+  import { editVideoTools, viewOf } from './assistant/tools';
 
   let { active }: FeatureProps = $props();
 
   const s = new EditVideoState();
-  // Lets automated UI checks drive this screen in development builds.
-  if (import.meta.env.DEV) (window as any).__reevz = { ...(window as any).__reevz, editVideo: s };
+
+  // The assistant edits this same state; everything it does for one request is one undo step.
+  const assistant = new AssistantSession({
+    system: SYSTEM_PROMPT,
+    tools: editVideoTools(s),
+    context: (askFirst) => contextText(viewOf(s), askFirst),
+    begin: () => s.beginBatch(),
+    end: () => {
+      const before = s.endBatch();
+      if (!before) return null;
+      return {
+        can: () => s.undoesTo(before),
+        run: () => {
+          if (s.undoesTo(before)) s.undo();
+        },
+      };
+    },
+  });
+  // Lets automated UI checks drive this screen, and the assistant's tools, in development builds.
+  if (import.meta.env.DEV) (window as any).__reevz = { ...(window as any).__reevz, editVideo: s, assistant, assistantTools: editVideoTools(s) };
+  const SUGGESTIONS = [
+    'Cut the long pauses',
+    'Remove the ums and ahs',
+    'Put my logo small in the top-right corner',
+    'Make a 30-second version with the best moments',
+  ];
+  /** What the side column shows: the editing panels, or the assistant. */
+  let side = $state<'edit' | 'assistant'>('edit');
 
   let viewer = $state<ReturnType<typeof Viewer>>();
   let timeline = $state<ReturnType<typeof Timeline>>();
@@ -178,9 +209,24 @@
   </div>
 
   <aside class="side">
-    <MediaPanel {s} onimport={pick} />
-    <InspectorPanel {s} />
-    <ExportPanel {s} onBeforeExport={() => viewer?.stop()} />
+    <div class="tabs" role="tablist" aria-label="Side panel">
+      <button class="tab" role="tab" aria-selected={side === 'edit'} class:on={side === 'edit'} onclick={() => (side = 'edit')}>
+        <Icon name="sliders" size={14} /> Edit
+      </button>
+      <button class="tab" role="tab" aria-selected={side === 'assistant'} class:on={side === 'assistant'} onclick={() => (side = 'assistant')}>
+        <Icon name="sparkles" size={14} /> Assistant
+        {#if assistant.running}<span class="busy" title="Working"></span>{/if}
+      </button>
+    </div>
+    <!-- Both stay mounted while hidden, so an export or a request keeps going. -->
+    <div class="pane edit" hidden={side !== 'edit'}>
+      <MediaPanel {s} onimport={pick} />
+      <InspectorPanel {s} />
+      <ExportPanel {s} onBeforeExport={() => viewer?.stop()} />
+    </div>
+    <div class="pane" hidden={side !== 'assistant'}>
+      <AssistantPanel session={assistant} suggestions={SUGGESTIONS} onsettings={() => openSettings('assistant')} />
+    </div>
   </aside>
 
   <div class="timeline-area">
@@ -268,8 +314,65 @@
     grid-area: side;
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 12px;
     min-height: 0;
+  }
+  .tabs {
+    display: flex;
+    gap: 3px;
+    padding: 3px;
+    border: 1px solid var(--line);
+    border-radius: 11px;
+    background: var(--panel);
+  }
+  .tab {
+    flex: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    height: 30px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--muted);
+    font: 600 13px/1 var(--font);
+    cursor: pointer;
+  }
+  .tab:hover {
+    color: var(--ink);
+  }
+  .tab.on {
+    background: var(--surface);
+    color: var(--ink);
+    box-shadow: inset 0 0 0 1px var(--line-strong);
+  }
+  .tab.on :global(.icon) {
+    color: var(--accent);
+  }
+  .busy {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+    animation: pulse 1.2s ease-in-out infinite;
+  }
+  @keyframes pulse {
+    50% {
+      opacity: 0.3;
+    }
+  }
+  .pane {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .pane[hidden] {
+    display: none;
+  }
+  .pane.edit {
+    gap: 14px;
     overflow-y: auto;
     margin-right: -8px;
     padding-right: 8px;

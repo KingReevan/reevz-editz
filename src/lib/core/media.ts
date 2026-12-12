@@ -1,5 +1,6 @@
 // The shared media engine in Rust (src-tauri/src/engine), as typed functions.
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+import { startJob, type JobEvent } from './jobs';
 
 export type MediaKind = 'video' | 'image' | 'audio';
 
@@ -72,3 +73,64 @@ export async function videoFilmstrip(path: string, duration: number, height = 90
 
 /** A URL the webview can load a local file from. Call `probeMedia` on the file first. */
 export const mediaUrl = (path: string) => convertFileSrc(path);
+
+/** One exact frame of a video (or a picture) at `seconds`, at most `width` pixels wide. */
+export async function videoFrame(path: string, seconds: number, width: number): Promise<ImageBitmap> {
+  const bytes = await invoke<ArrayBuffer>('video_frame', { path, seconds, width });
+  return createImageBitmap(new Blob([bytes], { type: 'image/jpeg' }));
+}
+
+export type MomentKind = 'pauses' | 'cuts' | 'black' | 'frozen' | 'loud';
+
+/** A stretch of a file, in seconds. */
+export interface Span {
+  start: number;
+  end: number;
+}
+
+/** What `findMoments` finds, in seconds into the file. */
+export interface Moments {
+  pauses: Span[];
+  /** Cuts between shots; `score` (0–100) is how different the shots are. */
+  cuts: { at: number; score: number }[];
+  black: Span[];
+  frozen: Span[];
+  /** The loudest seconds, loudest first, in LUFS. */
+  loud: { at: number; loudness: number }[];
+  /** The whole stretch's loudness, in LUFS. */
+  loudness: number | null;
+}
+
+export interface MomentsRequest {
+  path: string;
+  from: number;
+  to: number;
+  kinds: MomentKind[];
+  pauseDb?: number;
+  minPause?: number;
+}
+
+/** Looks through part of a file for pauses, cuts, black or frozen picture and loud moments. */
+export const findMoments = (request: MomentsRequest, onEvent: (e: JobEvent) => void) =>
+  startJob<Moments>('find_moments', { request }, onEvent);
+
+export interface SpokenWord {
+  /** Seconds into the file. */
+  start: number;
+  end: number;
+  text: string;
+}
+
+export interface SpeechRequest {
+  path: string;
+  from: number;
+  to: number;
+  /** A whisper.cpp model file. */
+  model: string;
+  language: string;
+  gpu: boolean;
+}
+
+/** What is said in part of a file, word by word. */
+export const transcribeSpeech = (request: SpeechRequest, onEvent: (e: JobEvent) => void) =>
+  startJob<SpokenWord[]>('transcribe_speech', { request }, onEvent);

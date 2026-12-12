@@ -22,6 +22,12 @@ pub enum AppError {
     #[error("Cancelled")]
     Cancelled,
 
+    /// The assistant has no way to sign in to the Claude API.
+    #[error(
+        "The assistant isn't signed in to Claude. Paste a Claude API key in Settings › AI assistant, or run `ant auth login` and restart Reevz Editz."
+    )]
+    NoCredentials,
+
     #[error("{0}")]
     Io(#[from] std::io::Error),
 
@@ -40,6 +46,7 @@ impl AppError {
             Self::FfmpegMissing => "ffmpegMissing",
             Self::Ffmpeg(_) => "ffmpeg",
             Self::Cancelled => "cancelled",
+            Self::NoCredentials => "noCredentials",
             Self::Io(_) => "io",
             Self::Json(_) => "json",
         }

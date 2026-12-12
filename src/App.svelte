@@ -3,11 +3,13 @@
   import { engine, refreshEngine } from '$lib/core/engine.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Settings from './settings/Settings.svelte';
+  import { onOpenSettings } from './settings/open';
 
   /** The open tool's id, or SETTINGS. */
   const SETTINGS = 'settings';
   let activeId = $state(features[0]?.id ?? SETTINGS);
   refreshEngine();
+  $effect(() => onOpenSettings(() => (activeId = SETTINGS)));
 
   // The sidebar can fold down to its icons; it stays the way it was left.
   const SIDEBAR_KEY = 'reevz.sidebar';

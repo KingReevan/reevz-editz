@@ -194,7 +194,7 @@ async fn read_progress(
     Ok(())
 }
 
-fn parse_out_time(line: &str) -> Option<f64> {
+pub fn parse_out_time(line: &str) -> Option<f64> {
     let micros: f64 = line.strip_prefix("out_time_us=")?.trim().parse().ok()?;
     (micros >= 0.0).then_some(micros / 1_000_000.0)
 }

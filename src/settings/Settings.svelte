@@ -2,10 +2,12 @@
   // Settings: everything about the app itself, one section at a time, chosen from the menu at the
   // left. The sections are listed in sections.ts.
   import Icon from '$lib/ui/Icon.svelte';
+  import { onOpenSettings } from './open';
   import { sections } from './sections';
 
   let openId = $state(sections[0].id);
   const open = $derived(sections.find((x) => x.id === openId) ?? sections[0]);
+  $effect(() => onOpenSettings((id) => (openId = id)));
 </script>
 
 <div class="settings">

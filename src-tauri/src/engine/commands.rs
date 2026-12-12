@@ -3,10 +3,16 @@
 use std::path::Path;
 
 use serde::Serialize;
-use tauri::{ipc::Response, AppHandle, Manager};
+use tauri::{
+    ipc::{Channel, Response},
+    AppHandle, Manager, State,
+};
 
-use super::{ffmpeg, probe, thumbnails, waveform};
-use crate::error::{AppError, AppResult};
+use super::{ffmpeg, frames, moments, probe, thumbnails, transcribe, waveform};
+use crate::{
+    error::{AppError, AppResult},
+    jobs::{JobEvent, Jobs},
+};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -57,4 +63,37 @@ pub async fn video_thumbnails(
     let layout = thumbnails::Layout { interval_ms, count, columns, height };
     let jpeg = thumbnails::filmstrip(Path::new(&path), layout).await?;
     Ok(Response::new(jpeg))
+}
+
+/// One exact frame of a video (or a picture), at most `width` pixels wide, as a JPEG.
+#[tauri::command]
+pub async fn video_frame(path: String, seconds: f64, width: u32) -> AppResult<Response> {
+    let jpeg = frames::frame(Path::new(&path), seconds, width).await?;
+    Ok(Response::new(jpeg))
+}
+
+/// Pauses, cuts, black or frozen picture and loud moments in part of a file (see `moments.rs`).
+#[tauri::command]
+pub async fn find_moments(
+    jobs: State<'_, Jobs>,
+    job_id: String,
+    request: moments::Request,
+    on_event: Channel<JobEvent>,
+) -> AppResult<moments::Moments> {
+    let job = jobs.start(&job_id, on_event);
+    job.stage("Looking through the file");
+    moments::find(&request, &job.token, |p| job.progress(p)).await
+}
+
+/// What is said in part of a file, word by word (see `transcribe.rs`).
+#[tauri::command]
+pub async fn transcribe_speech(
+    jobs: State<'_, Jobs>,
+    job_id: String,
+    request: transcribe::Request,
+    on_event: Channel<JobEvent>,
+) -> AppResult<Vec<transcribe::Word>> {
+    let job = jobs.start(&job_id, on_event);
+    job.stage("Listening");
+    transcribe::transcribe(&request, &format!("transcribe-{job_id}"), &job.token, |p| job.progress(p)).await
 }

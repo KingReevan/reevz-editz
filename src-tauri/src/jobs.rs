@@ -70,6 +70,14 @@ impl Jobs {
         Job { id: id.to_owned(), jobs: self.clone(), token, channel }
     }
 
+    /// Registers something that can be stopped but reports no progress, such as a request to
+    /// Claude. `cancel_job(id)` stops it; it stays registered until the returned handle is dropped.
+    pub fn watch(&self, id: &str) -> Watch {
+        let token = CancelToken::default();
+        self.lock().insert(id.to_owned(), token.clone());
+        Watch { id: id.to_owned(), jobs: self.clone(), token }
+    }
+
     pub fn cancel(&self, id: &str) -> bool {
         match self.lock().get(id) {
             Some(token) => {
@@ -105,6 +113,19 @@ impl Job {
 }
 
 impl Drop for Job {
+    fn drop(&mut self) {
+        self.jobs.lock().remove(&self.id);
+    }
+}
+
+/// Something registered by `Jobs::watch`: pass `token` to whatever should stop on cancel.
+pub struct Watch {
+    id: String,
+    jobs: Jobs,
+    pub token: CancelToken,
+}
+
+impl Drop for Watch {
     fn drop(&mut self) {
         self.jobs.lock().remove(&self.id);
     }

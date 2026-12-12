@@ -157,6 +157,8 @@ export class EditVideoState {
   #nextMedia = 1;
   /** The state before a change that's still going on (a slider being dragged). */
   #adjusting: Snapshot | null = null;
+  /** The state before the assistant started on a request: all it changes is one undo step. */
+  #batch: Snapshot | null = null;
   /** New clip ids, for the functions in timeline.ts. */
   readonly ids: Ids = { clip: () => this.#nextId++ };
   #noticeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -533,6 +535,8 @@ export class EditVideoState {
   /** Records `before` as what undo goes back to, if anything changed since. */
   commitFrom(before: Snapshot) {
     this.tracks = fitTracks(this.tracks, this.clips);
+    // While the assistant works, its changes add up to one step, recorded when it finishes.
+    if (this.#batch) return;
     if (sameSnapshot(before, this.snapshot())) return;
     this.#undo.push(before);
     if (this.#undo.length > HISTORY_LIMIT) this.#undo.shift();
@@ -540,7 +544,46 @@ export class EditVideoState {
     this.#syncHistory();
   }
 
+  /** True while the assistant works on a request. */
+  get batching() {
+    return this.#batch !== null;
+  }
+
+  /** Starts a run of changes that one undo takes back: the assistant's work on one request. */
+  beginBatch() {
+    this.#batch ??= this.snapshot();
+  }
+
+  /**
+   * Ends the run: everything changed since `beginBatch` becomes one undo step. Returns what that
+   * step goes back to, or null when nothing changed.
+   */
+  endBatch(): Snapshot | null {
+    const before = this.#batch;
+    if (!before) return null;
+    this.#batch = null;
+    this.commitFrom(before);
+    return this.#undo.at(-1) === before ? before : null;
+  }
+
+  /** Whether the next undo goes back to `before`: the step that recorded it is still the last one. */
+  undoesTo(before: Snapshot) {
+    return this.undoCount > 0 && this.#undo.at(-1) === before;
+  }
+
+  /** Changes the edit as the assistant's tools do: `next` replaces those parts, as one undo step. */
+  change(next: Partial<Snapshot>) {
+    this.#change(next);
+  }
+
+  /** Moves the playhead to timeline second `t` and selects clips `ids`, to show the person something. */
+  showAt(t: number | null, ids: number[] | null = null) {
+    if (t !== null) this.#playheadTo(Math.round(t * this.fps));
+    if (ids) this.selectMany(ids);
+  }
+
   undo() {
+    if (this.#batch) return this.#tell('The assistant is working. Press Stop first, then undo.', 'info');
     const prev = this.#undo.pop();
     if (!prev) return this.#tell('Nothing to undo.', 'info');
     this.#redo.push(this.snapshot());
@@ -548,6 +591,7 @@ export class EditVideoState {
   }
 
   redo() {
+    if (this.#batch) return this.#tell('The assistant is working. Press Stop first, then redo.', 'info');
     const next = this.#redo.pop();
     if (!next) return this.#tell('Nothing to redo.', 'info');
     this.#undo.push(this.snapshot());

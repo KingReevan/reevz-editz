@@ -7,10 +7,12 @@
 //!              run FFmpeg with progress and cancel.
 //! - `jobs`     long tasks (exports now, YouTube uploads later): progress events and cancel.
 //! - `features` one folder per editor feature. Each one owns its commands.
+//! - `assistant` the AI assistant's sign-in and its requests to the Claude API.
 //!
 //! To add a feature: create `features/<name>/`, add it to `features/mod.rs`, and list its
 //! commands in `generate_handler!` below.
 
+mod assistant;
 mod engine;
 mod error;
 mod features;
@@ -27,7 +29,19 @@ fn main() {
             engine::commands::probe_media,
             engine::commands::audio_waveform,
             engine::commands::video_thumbnails,
+            engine::commands::video_frame,
+            engine::commands::find_moments,
+            engine::commands::transcribe_speech,
             jobs::cancel_job,
+            // The AI assistant
+            assistant::assistant_sign_in_status,
+            assistant::assistant_save_key,
+            assistant::assistant_clear_key,
+            assistant::proxy::assistant_fetch,
+            assistant::claude_code::claude_code_status,
+            assistant::claude_code::claude_code_run,
+            assistant::mcp::assistant_tools_serve,
+            assistant::mcp::assistant_tool_done,
             // Features
             features::counter_overlay::counter_overlay_export,
             features::edit_video::edit_video_export,
