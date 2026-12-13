@@ -23,14 +23,24 @@
 //! kept. A video at another frame rate is cut on the timeline's frames and changed to its rate.
 //! Sound is cut to the sample, with tiny fades at each cut so it doesn't click.
 //!
-//! Pure: no files are touched, so every case is easy to test.
+//! A picture clip can fade in and out: its see-through part grows and shrinks, so it fades into
+//! what's below it (black, on the bottom track).
+//!
+//! Graphics (titles, icons, timers the edit draws itself) come drawn by the UI as PNG pictures,
+//! at the size they show. A graphic that never changes is a still picture. One that does (a
+//! timer) is a list of pictures, each shown for a number of frames, which FFmpeg reads as a
+//! video (a concat list): `graphic_files` writes them, and they follow the request's files in the
+//! list of sources.
+//!
+//! Pure, but for `graphic_files` handing back the files to write: so every case is easy to test.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
 use crate::{
     engine::{
+        png::{base64, png_size},
         probe::{MediaInfo, MediaKind},
         render::{check_output, Step},
     },
@@ -62,6 +72,8 @@ const MAX_SPANS: usize = 40;
 const LONG_GRAPH: usize = 12_000;
 /// AAC at 192 kbps: plenty for YouTube, which re-encodes sound to about 128 kbps.
 const AUDIO_BITRATE: &str = "192k";
+/// Most pictures a request's graphics may have: a timer to the hundredth changes on every frame.
+const MAX_GRAPHIC_PICTURES: usize = 20_000;
 const STEREO_48K: &str = "aformat=sample_rates=48000:channel_layouts=stereo";
 
 #[derive(Debug, Clone, Deserialize)]
@@ -86,6 +98,28 @@ pub struct ExportRequest {
     /// Sound tracks, all heard together.
     #[serde(default)]
     pub audio: Vec<Vec<Piece>>,
+    /// Graphics the edit draws. They follow `sources` in the list clips name theirs from: a
+    /// clip's source `sources.len() + i` is graphic `i`.
+    #[serde(default)]
+    pub graphics: Vec<GraphicSource>,
+}
+
+/// A graphic, drawn by the UI.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphicSource {
+    /// PNG pictures in base64, all the same size.
+    pub pictures: Vec<String>,
+    /// For a graphic that changes (a timer): which picture shows, one after another from its
+    /// first frame, and for how many frames of the edit. Empty: the first picture, still.
+    #[serde(default)]
+    pub shows: Vec<Shown>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct Shown {
+    pub picture: usize,
+    pub frames: u32,
 }
 
 /// A clip: seconds `start` up to `end` of a file, placed `at` seconds into the edit. A still
@@ -114,6 +148,11 @@ pub struct Piece {
     /// How loud a sound clip is: 1 as it was recorded.
     #[serde(default = "one")]
     pub volume: f64,
+    /// Seconds a picture takes to fade in from its start, and out to its end.
+    #[serde(default)]
+    pub fade_in: f64,
+    #[serde(default)]
+    pub fade_out: f64,
 }
 
 fn one() -> f64 {
@@ -124,7 +163,7 @@ impl Piece {
     /// A clip of the first source, plain: fitted in the frame, as loud as recorded.
     #[cfg(test)]
     pub fn new(at: f64, start: f64, end: f64) -> Self {
-        Piece { source: 0, at, start, end, x: 0.0, y: 0.0, scale: 1.0, opacity: 1.0, volume: 1.0 }
+        Piece { source: 0, at, start, end, x: 0.0, y: 0.0, scale: 1.0, opacity: 1.0, volume: 1.0, fade_in: 0.0, fade_out: 0.0 }
     }
 
     fn length(&self) -> f64 {
@@ -139,6 +178,10 @@ impl Piece {
     /// Fitted in the middle of the frame, fully showing.
     fn plain(&self) -> bool {
         self.x == 0.0 && self.y == 0.0 && self.scale == 1.0 && self.opacity >= 1.0
+    }
+
+    fn faded(&self) -> bool {
+        self.fade_in > 0.0 || self.fade_out > 0.0
     }
 
     /// Placed and sounding the same as `other`, so the two can be read as one.
@@ -185,13 +228,18 @@ struct Format {
     fps: f64,
 }
 
-/// `sources` are the request's files, read (in the same order).
+/// `sources` are the request's files, read (in the same order), then its graphics as
+/// `graphic_files` gives them.
 pub fn build(req: &ExportRequest, sources: &[MediaInfo], target: &Target) -> AppResult<Plan> {
     let paths: Vec<&str> = req.sources.iter().map(String::as_str).collect();
     check_output(&req.output_path, &paths)?;
-    if sources.len() != req.sources.len() {
+    if sources.len() != req.sources.len() + req.graphics.len() {
         return Err(AppError::user("Some of the edit's files couldn't be read. Import them again."));
     }
+    // The graphics that change are lists of pictures, opened as such.
+    let lists: Vec<bool> = (0..sources.len())
+        .map(|i| i.checked_sub(req.sources.len()).is_some_and(|g| !req.graphics[g].shows.is_empty()))
+        .collect();
     let fmt = format(req, sources);
     let frame = 1.0 / fmt.fps;
     let video = tracks(&req.video, sources, frame, true)?;
@@ -203,7 +251,7 @@ pub fn build(req: &ExportRequest, sources: &[MediaInfo], target: &Target) -> App
     // A hidden track can reach past the rest: the edit is as long as the timeline.
     let duration = last.max(finite(req.duration).min(last + 24.0 * 3600.0));
 
-    let mut g = Graph { sources, fmt, half: frame / 2.0, inputs: Vec::new(), lines: Vec::new() };
+    let mut g = Graph { sources, lists: &lists, fmt, half: frame / 2.0, inputs: Vec::new(), lines: Vec::new() };
     pictures(&mut g, &video, duration);
     sounds(&mut g, &audio, duration);
 
@@ -240,6 +288,77 @@ pub fn build(req: &ExportRequest, sources: &[MediaInfo], target: &Target) -> App
         audio,
         graph_file,
     })
+}
+
+/// The request's graphics as sources, and the files to write for them in `dir` before running
+/// the plan. A graphic that never changes is one still picture. One that changes is a list of
+/// pictures, each shown for its frames at `fps` (the edit's rate), read as a video.
+pub fn graphic_files(req: &ExportRequest, fps: f64, dir: &Path) -> AppResult<(Vec<MediaInfo>, Vec<(PathBuf, Vec<u8>)>)> {
+    let fps = if valid_rate(fps) { fps } else { DEFAULT_FPS };
+    let broken = || AppError::user("A graphic couldn't be drawn for the export. Export again.");
+    let total: usize = req.graphics.iter().map(|g| g.pictures.len()).sum();
+    if total > MAX_GRAPHIC_PICTURES {
+        return Err(AppError::user(format!(
+            "The graphics change {total} times, more than {MAX_GRAPHIC_PICTURES}: a timer to the hundredth changes on every frame. Show it for less time, or count in whole seconds."
+        )));
+    }
+    let mut infos = Vec::with_capacity(req.graphics.len());
+    let mut files = Vec::new();
+    for (i, g) in req.graphics.iter().enumerate() {
+        let pictures = g.pictures.iter().map(|p| base64(p).ok_or_else(broken)).collect::<AppResult<Vec<_>>>()?;
+        let size = pictures.first().and_then(|b| png_size(b)).ok_or_else(broken)?;
+        if pictures.iter().any(|b| png_size(b) != Some(size)) {
+            return Err(broken());
+        }
+        let (width, height) = size;
+        let info = |path: &Path, kind: MediaKind, duration: f64| MediaInfo {
+            path: path.to_string_lossy().into_owned(),
+            name: format!("graphic {}", i + 1),
+            kind,
+            duration,
+            width,
+            height,
+            rotation: 0,
+            fps: None,
+            video_codec: None,
+            has_audio: false,
+            size_bytes: 0,
+        };
+        if g.shows.is_empty() {
+            let path = dir.join(format!("graphic{i}.png"));
+            infos.push(info(&path, MediaKind::Image, 0.0));
+            files.push((path, pictures.into_iter().next().unwrap_or_default()));
+            continue;
+        }
+        if g.shows.iter().any(|show| show.picture >= pictures.len() || show.frames == 0) {
+            return Err(broken());
+        }
+        // A picture in a list is read as one frame, at its start. The last one also gets a frame
+        // of its own at the very end, so the video reaches it rather than ending where it starts.
+        let mut shows = g.shows.clone();
+        if let Some(last) = shows.last_mut().filter(|show| show.frames > 1) {
+            last.frames -= 1;
+            let picture = last.picture;
+            shows.push(Shown { picture, frames: 1 });
+        }
+        let names: Vec<String> = (0..pictures.len()).map(|j| format!("graphic{i}_{j:05}.png")).collect();
+        let micro = |secs: f64| (secs * 1e6).round() / 1e6;
+        let mut list = String::from("ffconcat version 1.0\n");
+        let mut at: u64 = 0;
+        for show in &shows {
+            // Between times rounded to the microsecond, so the durations add up with no drift.
+            let next = at + u64::from(show.frames);
+            let secs = micro(next as f64 / fps) - micro(at as f64 / fps);
+            // Each picture is read at a microsecond time base (the default is 1/25 s).
+            list.push_str(&format!("file '{}'\noption framerate 1000000\nduration {}\n", names[show.picture], num(secs)));
+            at = next;
+        }
+        let path = dir.join(format!("graphic{i}.ffconcat"));
+        infos.push(info(&path, MediaKind::Video, at as f64 / fps));
+        files.push((path, list.into_bytes()));
+        files.extend(names.into_iter().zip(pictures).map(|(name, bytes)| (dir.join(name), bytes)));
+    }
+    Ok((infos, files))
 }
 
 /// The size and frame rate asked for, else the first video's, else the usual ones.
@@ -295,6 +414,7 @@ fn tidy(pieces: &[Piece], sources: &[MediaInfo], frame: f64, picture: bool) -> A
         if end - start < tolerance {
             continue;
         }
+        let fade = |secs: f64| if picture { finite(secs).clamp(0.0, end - start) } else { 0.0 };
         list.push(Piece {
             source: p.source,
             at: finite(p.at).max(0.0),
@@ -305,6 +425,8 @@ fn tidy(pieces: &[Piece], sources: &[MediaInfo], frame: f64, picture: bool) -> A
             scale: if p.scale.is_finite() { p.scale.clamp(0.01, 20.0) } else { 1.0 },
             opacity: if p.opacity.is_finite() { p.opacity.clamp(0.0, 1.0) } else { 1.0 },
             volume: if p.volume.is_finite() { p.volume.clamp(0.0, 4.0) } else { 1.0 },
+            fade_in: fade(p.fade_in),
+            fade_out: fade(p.fade_out),
         });
     }
     list.sort_by(|a, b| a.at.total_cmp(&b.at));
@@ -314,14 +436,17 @@ fn tidy(pieces: &[Piece], sources: &[MediaInfo], frame: f64, picture: bool) -> A
             Some(prev) if p.at < prev.finish() - tolerance => {
                 return Err(AppError::user("Two clips on one track overlap. Undo the last change and export again."))
             }
-            // One clip, so the sound doesn't dip where it was split.
+            // One clip, so the sound doesn't dip where it was split (and with no fade between).
             Some(prev)
                 if p.source == prev.source
                     && p.same_look(prev)
+                    && prev.fade_out == 0.0
+                    && p.fade_in == 0.0
                     && p.at - prev.finish() < tolerance
                     && (p.start - prev.end).abs() < tolerance =>
             {
-                prev.end = p.end
+                prev.end = p.end;
+                prev.fade_out = p.fade_out;
             }
             _ => out.push(p),
         }
@@ -407,6 +532,8 @@ fn readings(pieces: &[Piece], sources: &[MediaInfo], skip: f64, max: usize, tole
 /// The FFmpeg inputs and filters being put together.
 struct Graph<'a> {
     sources: &'a [MediaInfo],
+    /// Which sources are lists of pictures (graphics that change).
+    lists: &'a [bool],
     fmt: Format,
     half: f64,
     inputs: Vec<Vec<String>>,
@@ -431,6 +558,9 @@ impl Graph<'_> {
         args.extend(strings(if picture { &["-an", "-sn", "-dn"] } else { &["-vn", "-sn", "-dn"] }));
         if let Some(n) = threads {
             args.extend(strings(&["-threads", &n.to_string()]));
+        }
+        if self.lists[source] {
+            args.extend(strings(&["-f", "concat", "-safe", "0"]));
         }
         args.extend(strings(&["-i", &file.path]));
         self.inputs.push(args);
@@ -517,7 +647,7 @@ fn pictures(g: &mut Graph, video: &[Vec<Piece>], duration: f64) {
 
     // The bottom track can be built without see-through parts when every clip on it is a plain
     // video: it's quicker, and nothing needs laying over black.
-    let opaque = shown[0].iter().all(|(p, _)| p.plain() && g.sources[p.source].kind == MediaKind::Video);
+    let opaque = shown[0].iter().all(|(p, _)| p.plain() && !p.faded() && g.sources[p.source].kind == MediaKind::Video);
     let layers = shown.len() - usize::from(opaque);
     let video_openings: usize = shown
         .iter()
@@ -646,6 +776,13 @@ fn picture_filter(g: &Graph, p: &Piece, at: &Place, seek: f64, opaque: bool) -> 
     f.push_str(",format=yuva420p");
     if p.opacity < 1.0 {
         f.push_str(&format!(",lut=a=val*{}", num(p.opacity)));
+    }
+    // Times count from the clip's first frame here.
+    if p.fade_in > 0.0 {
+        f.push_str(&format!(",fade=t=in:st=0:d={}:alpha=1", num(p.fade_in)));
+    }
+    if p.fade_out > 0.0 {
+        f.push_str(&format!(",fade=t=out:st={}:d={}:alpha=1", num(p.length() - p.fade_out), num(p.fade_out)));
     }
     if let Some((cw, ch, cx, cy)) = at.crop {
         f.push_str(&format!(",crop={cw}:{ch}:{cx}:{cy}"));
@@ -845,6 +982,7 @@ mod tests {
             duration: 0.0,
             video,
             audio,
+            graphics: vec![],
         }
     }
 
@@ -1152,6 +1290,106 @@ mod tests {
             assert_eq!(p.inputs, 1);
             assert!(!graph(&p).contains("overlay"));
         }
+    }
+
+    #[test]
+    fn pictures_fade_in_and_out_over_what_is_below() {
+        let source = video(10.0, Some(30.0), false);
+        // The only clip, fading in over 0.5 s and out over 1 s: laid over black, so it fades from
+        // and to black.
+        let faded = with(Piece::new(0.0, 0.0, 4.0), |p| {
+            p.fade_in = 0.5;
+            p.fade_out = 1.0;
+        });
+        let p = plan_of(&request(&[&source], vec![faded], vec![]), &[&source]).unwrap();
+        let g = graph(&p);
+        assert!(g.contains("color=c=black:s=1920x1080:r=30,trim=end_frame=120,setsar=1[vbase]"), "{g}");
+        assert!(g.contains("format=yuva420p,fade=t=in:st=0:d=0.500000:alpha=1,fade=t=out:st=3.000000:d=1.000000:alpha=1"), "{g}");
+
+        // Fades are kept within the clip, and two parts of one clip are read as one only where
+        // there's no fade between them.
+        let long = with(Piece::new(0.0, 0.0, 1.0), |p| p.fade_in = 5.0);
+        let first = with(Piece::new(1.0, 1.0, 2.0), |p| p.fade_out = 0.5);
+        let second = with(Piece::new(2.0, 2.0, 3.0), |p| p.fade_in = 0.5);
+        let p = plan_of(&request(&[&source], vec![long, first, second], vec![]), &[&source]).unwrap();
+        // The first two follow on with no fade between: one, fading in (over at most its first
+        // second) and out. The third fades in, so it stays apart.
+        assert_eq!(p.video[0].len(), 2);
+        assert_eq!((p.video[0][0].fade_in, p.video[0][0].fade_out, p.video[0][0].end), (1.0, 0.5, 2.0));
+        assert_eq!(p.video[0][1].fade_in, 0.5);
+        let joined = vec![with(Piece::new(0.0, 0.0, 1.0), |p| p.fade_in = 0.25), with(Piece::new(1.0, 1.0, 2.0), |p| p.fade_out = 0.25)];
+        let p = plan_of(&request(&[&source], joined, vec![]), &[&source]).unwrap();
+        assert_eq!(p.video[0].len(), 1);
+        assert_eq!((p.video[0][0].fade_in, p.video[0][0].fade_out, p.video[0][0].end), (0.25, 0.25, 2.0));
+    }
+
+    fn png(w: u32, h: u32) -> String {
+        let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        bytes.extend(w.to_be_bytes());
+        bytes.extend(h.to_be_bytes());
+        bytes.extend([8, 6, 0, 0, 0]);
+        crate::engine::png::encode(&bytes)
+    }
+
+    #[test]
+    fn a_still_graphic_is_a_picture_and_a_timer_a_list_of_them() {
+        let source = video(10.0, Some(30.0), false);
+        let mut req = layered(&[&source], vec![back_to_back(&[(0.0, 4.0)])], vec![]);
+        req.fps = 30.0;
+        req.graphics = vec![
+            GraphicSource { pictures: vec![png(200, 80)], shows: vec![] },
+            // 3, 2, 1, 0 over 3.5 s: the last for half a second.
+            GraphicSource {
+                pictures: (0..4).map(|_| png(300, 100)).collect(),
+                shows: vec![
+                    Shown { picture: 0, frames: 30 },
+                    Shown { picture: 1, frames: 30 },
+                    Shown { picture: 2, frames: 30 },
+                    Shown { picture: 3, frames: 15 },
+                ],
+            },
+        ];
+        let (infos, files) = graphic_files(&req, req.fps, Path::new("tmp")).unwrap();
+        assert_eq!((infos[0].kind, infos[0].width, infos[0].height), (MediaKind::Image, 200, 80));
+        assert_eq!((infos[1].kind, infos[1].width, infos[1].duration), (MediaKind::Video, 300, 3.5));
+        assert!(infos[1].path.ends_with("graphic1.ffconcat"));
+        let list = files.iter().find(|(p, _)| p.ends_with("graphic1.ffconcat")).map(|(_, b)| String::from_utf8(b.clone()).unwrap()).unwrap();
+        let durations: Vec<&str> = list.lines().filter_map(|l| l.strip_prefix("duration ")).collect();
+        // The last picture also has its own last frame, so the video reaches the end.
+        assert_eq!(durations, ["1.000000", "1.000000", "1.000000", "0.466667", "0.033333"]);
+        assert!(list.contains("file 'graphic1_00003.png'\noption framerate 1000000\nduration 0.466667"), "{list}");
+        assert_eq!(files.len(), 1 + 1 + 4);
+
+        // On V2 and V3: the still one as a picture, the timer read as a video from its list.
+        let still = with(Piece::new(0.5, 0.0, 2.0), |p| {
+            p.source = 1;
+            p.scale = 0.2;
+        });
+        let timer = with(Piece::new(0.0, 0.0, 3.5), |p| {
+            p.source = 2;
+            p.scale = 0.3;
+            p.fade_out = 0.5;
+        });
+        req.video = vec![back_to_back(&[(0.0, 4.0)]), vec![still], vec![timer]];
+        let mut sources = vec![source.clone()];
+        sources.extend(infos);
+        let target = Target { write_to: Path::new("out.mp4.part"), aac_encoder: "aac_mf", graph_path: Path::new("graph.txt") };
+        let p = build(&req, &sources, &target).unwrap();
+        let args = p.steps[0].args.join(" ");
+        assert!(args.contains("-loop 1 -framerate 30 -t 2.066667 -i tmp"), "{args}");
+        assert!(args.contains("-an -sn -dn -f concat -safe 0 -i tmp"), "{args}");
+        let g = graph(&p);
+        // Read at the edit's rate, from its first picture.
+        assert!(g.contains("[2:V:0]trim=end=3.500000,setpts=PTS-STARTPTS,fps=30,tpad=stop_mode=clone:stop=2,trim=end_frame=105"), "{g}");
+        assert!(g.contains("fade=t=out:st=3.000000:d=0.500000:alpha=1"), "{g}");
+
+        // A request whose graphics weren't all given is refused.
+        assert!(build(&req, &sources[..2], &target).is_err());
+        let mut bad = req.clone();
+        bad.graphics[1].shows[0].picture = 9;
+        assert!(graphic_files(&bad, 30.0, Path::new("tmp")).is_err());
+        bad.graphics[1].pictures[1] = png(301, 100);
+        assert!(graphic_files(&bad, 30.0, Path::new("tmp")).is_err());
     }
 
     #[test]

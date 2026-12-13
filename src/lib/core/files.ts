@@ -55,6 +55,13 @@ export async function pickFile(title: string, filters: Filter[]): Promise<string
 
 /** Lets the user choose several files at once. */
 export async function pickFiles(title: string, filters: Filter[]): Promise<string[]> {
+  // Automated UI checks in development builds can answer the open window themselves.
+  const w = window as { __reevzOpenPaths?: string[] };
+  if (import.meta.env.DEV && w.__reevzOpenPaths) {
+    const paths = w.__reevzOpenPaths;
+    delete w.__reevzOpenPaths;
+    return paths;
+  }
   const picked = await open({ title, multiple: true, directory: false, filters });
   if (!picked) return [];
   return Array.isArray(picked) ? picked : [picked];

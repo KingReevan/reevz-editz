@@ -1,13 +1,16 @@
 <script lang="ts">
   // Where the selected pictures sit in the frame (position, size, see-through), and how loud the
   // selected sound is. Pictures on higher tracks cover those below, so a smaller or fainter one
-  // there is an overlay: the corner buttons make a picture-in-picture in one click.
+  // there is an overlay: the corner buttons make a picture-in-picture in one click. Each picture
+  // can fade in at its start and out at its end; a graphic's words, colours and timer are
+  // changed here too (GraphicEditor).
   //
   // Changes apply to every selected clip; dragging a slider shows the change as it goes and
   // records it for undo once it's let go.
   import Card from '$lib/ui/Card.svelte';
   import Icon from '$lib/ui/Icon.svelte';
-  import { lookOf, volumeOf, type Look } from './timeline';
+  import GraphicEditor from './GraphicEditor.svelte';
+  import { fadesOf, lookOf, volumeOf, type Look } from './timeline';
   import type { EditVideoState } from './state.svelte';
 
   let { s }: { s: EditVideoState } = $props();
@@ -16,10 +19,19 @@
   const sounds = $derived(s.selectedSounds);
   const look = $derived(pictures.length ? lookOf(pictures[0]) : null);
   const volume = $derived(sounds.length ? volumeOf(sounds[0]) : null);
+  const fades = $derived(pictures.length ? fadesOf(pictures[0]).map((f) => f / s.fps) : null);
+  /** The selected clips showing the same graphic as the first one selected. */
+  const graphicClips = $derived(pictures[0]?.graphic ? pictures.filter((c) => c.graphic === pictures[0].graphic) : []);
   const { width, height } = $derived(s.format);
 
   function setLook(change: Partial<Look>, done: boolean) {
     s.adjust({ look: change }, done, pictures.map((c) => c.id));
+  }
+
+  /** Seconds to fade in (`which` 0) or out (1). */
+  function setFade(which: 0 | 1, seconds: number) {
+    const frames = Math.max(0, Math.round(seconds * s.fps));
+    s.adjust(which === 0 ? { fadeIn: frames } : { fadeOut: frames }, true, pictures.map((c) => c.id));
   }
 
   function setVolume(v: number, done: boolean) {
@@ -37,11 +49,9 @@
   /** Picture-in-picture: a third of the size, tucked into a corner (or the middle). */
   function corner(cx: -1 | 0 | 1, cy: -1 | 0 | 1) {
     const clip = pictures[0];
-    const m = clip ? s.mediaOf(clip.source) : undefined;
-    if (!m) return;
+    if (!clip) return;
     const scale = 0.35;
-    const sw = m.info.width || width;
-    const sh = m.info.height || height;
+    const [sw, sh] = s.sizeOf(clip);
     const fit = Math.min(width / sw, height / sh) * scale;
     // Its size, and a margin of 3% of the width, as fractions of the frame.
     const [w, h] = [(sw * fit) / width, (sh * fit) / height];
@@ -140,7 +150,32 @@
           </button>
         </div>
         <p class="tip">Or drag it in the viewer; drag a corner there to resize it.</p>
+
+        {#if fades}
+          <div class="pair fades">
+            {#each ['Fade in', 'Fade out'] as name, i (name)}
+              <label>
+                <span>{name}</span>
+                <input
+                  class="num"
+                  type="number"
+                  min="0"
+                  step="0.1"
+                  value={Math.round(fades[i] * 100) / 100}
+                  title="Seconds"
+                  onchange={(e) => {
+                    const v = value(e);
+                    if (v !== null) setFade(i as 0 | 1, v);
+                  }}
+                />
+              </label>
+            {/each}
+          </div>
+        {/if}
       </div>
+      {#if graphicClips.length}
+        <GraphicEditor {s} clips={graphicClips} />
+      {/if}
     {/if}
 
     {#if volume !== null}
@@ -192,6 +227,12 @@
     display: flex;
     align-items: center;
     gap: 8px;
+  }
+  .fades {
+    margin: 12px 0 0;
+  }
+  .fades span {
+    white-space: nowrap;
   }
   .pair span,
   .slider span {

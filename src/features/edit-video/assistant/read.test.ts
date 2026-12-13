@@ -95,3 +95,24 @@ test('words are grouped into phrases', () => {
   assert.deepEqual(phrases(words).map((p) => p.words.length), [2, 2, 2]);
   assert.equal(phrases(words.slice(2), 9, 2).length, 2);
 });
+
+test('graphics, timers and fades are written out, and fade where they show', () => {
+  const timer = {
+    name: 'Countdown',
+    svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 160"><text>{timer}</text></svg>',
+    width: 400,
+    height: 160,
+    timer: { mode: 'down' as const, from: 10, format: 'm:ss' as const },
+  };
+  // Seconds 2–7 of the countdown (it shows 0:08 down to 0:04), fading in over half a second.
+  const clip: Clip = { id: 7, track: 'V2', source: 3, start: 60, end: 210, at: 30, graphic: timer, fadeIn: 15, fadeOut: 30 };
+  const files = [...view([]).files, { id: 3, name: 'Countdown', kind: 'image' as const, duration: 0, width: 400, height: 160, fps: null, hasAudio: false, graphic: timer }];
+  const v = view([clips[0], clip], { files, tracks: { video: [open, open], audio: [open] } });
+  const text = describe(v);
+  assert.match(text, /clip 7: 1–6 ← graphic "Countdown" \(media 3\) \(400×160, a timer counting down from 10 s as m:ss; this clip shows 0:08 to 0:04\); fades in over 0\.5 s, out over 1 s/);
+  assert.match(text, /media 3: graphic "Countdown" \(drawn by you, 400×160\), a timer counting down from 10 s/);
+  const layer = (f: number) => layersAt(v, f).find((l) => l.clip.id === 7)!;
+  assert.deepEqual([layer(30).fade, layer(45).fade, layer(100).fade, layer(165).fade], [0, 1, 1, 0.5]);
+  // A timer's layer knows how far into its graphic it is.
+  assert.equal(layer(45).seconds, 2.5);
+});

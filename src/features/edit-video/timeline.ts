@@ -20,9 +20,15 @@
 // then on: each is selected, moved, trimmed, split and deleted on its own (or together, when both
 // are selected).
 //
+// A picture clip can fade in at its start and out at its end. The fades belong to its outer
+// edges: trimming keeps them, and cutting a clip in two leaves the fade in on the first part and
+// the fade out on the second. A clip can also be a graphic, which the edit draws itself (see
+// graphic.ts); it keeps its drawing with it.
+//
 // Every function returns a new list, sorted by track (V1, V2…, then A1, A2…) and then by position
 // (see `tidy`). Those that change more than the clips they are given take a list of locked tracks,
 // whose clips they leave exactly as they are.
+import type { Graphic } from './graphic.ts';
 
 export type Kind = 'video' | 'audio';
 /** A track's name: V1, V2… for pictures, A1, A2… for sound. */
@@ -63,6 +69,11 @@ export interface Clip {
   readonly look?: Look;
   /** How loud a sound clip is, 0–1: 1 when not given. */
   readonly volume?: number;
+  /** Frames a picture takes to fade in at its start, and out at its end: none when not given. */
+  readonly fadeIn?: number;
+  readonly fadeOut?: number;
+  /** A graphic the edit draws (its source is then the graphic's entry in the media pool). */
+  readonly graphic?: Graphic;
 }
 
 /** A stretch that plays without a jump: clips of one file that follow on in the timeline and in the file. */
@@ -112,6 +123,20 @@ export const clipLength = (c: Clip) => c.end - c.start;
 export const clipEnd = (c: Clip) => c.at + clipLength(c);
 export const lookOf = (c: Clip): Look => c.look ?? PLAIN;
 export const volumeOf = (c: Clip) => c.volume ?? 1;
+/** A clip's fades in frames, each at most its length. */
+export const fadesOf = (c: Clip): [number, number] => [Math.min(c.fadeIn ?? 0, clipLength(c)), Math.min(c.fadeOut ?? 0, clipLength(c))];
+
+/** The first part of `c` when it is cut at source frame `end`: no fade out at the cut. */
+function firstPart(c: Clip, end: number): Clip {
+  const { fadeOut: _, ...rest } = c;
+  return { ...rest, end };
+}
+
+/** The second part of `c` when it is cut: from source frame `start`, at timeline frame `at`, with no fade in at the cut. */
+function secondPart(c: Clip, id: number, start: number, at: number): Clip {
+  const { fadeIn: _, ...rest } = c;
+  return { ...rest, id, start, at };
+}
 
 export function isPlain(look: Look) {
   return look.x === 0 && look.y === 0 && look.scale === 1 && look.opacity === 1;
@@ -178,7 +203,7 @@ export function splitAt(clips: readonly Clip[], f: number, ids: readonly number[
   for (const c of clips) {
     if (c.at < f && f < clipEnd(c) && (!ids || ids.includes(c.id))) {
       const at = c.start + (f - c.at);
-      out.push({ ...c, end: at }, { ...c, id: make.clip(), start: at, at: f });
+      out.push(firstPart(c, at), secondPart(c, make.clip(), at, f));
       cut = true;
     } else {
       out.push(c);
@@ -371,15 +396,8 @@ function cutOut(clips: readonly Clip[], track: Track, from: number, to: number, 
       continue;
     }
     const keepsLeft = c.at < from;
-    if (keepsLeft) out.push({ ...c, end: c.start + (from - c.at) });
-    if (clipEnd(c) > to) {
-      out.push({
-        ...c,
-        id: keepsLeft ? make.clip() : c.id,
-        start: c.start + (to - c.at),
-        at: to,
-      });
-    }
+    if (keepsLeft) out.push(firstPart(c, c.start + (from - c.at)));
+    if (clipEnd(c) > to) out.push(secondPart(c, keepsLeft ? make.clip() : c.id, c.start + (to - c.at), to));
   }
   return out;
 }
@@ -444,21 +462,41 @@ export function dropTrack(clips: readonly Clip[], track: Track): Clip[] {
   );
 }
 
-/** Changes the look or loudness of clips `ids`. */
-export function restyle(clips: readonly Clip[], ids: readonly number[], change: { look?: Partial<Look>; volume?: number }): Clip[] {
+/** A change to clips: where pictures sit, how loud sound is, pictures' fades (frames), a graphic's drawing. */
+export interface Style {
+  look?: Partial<Look>;
+  volume?: number;
+  fadeIn?: number;
+  fadeOut?: number;
+  graphic?: Graphic;
+}
+
+/** Changes clips `ids`: each takes the parts of `change` that apply to it. */
+export function restyle(clips: readonly Clip[], ids: readonly number[], change: Style): Clip[] {
   return clips.map((c) => {
     if (!ids.includes(c.id)) return c;
-    if (change.look && kindOf(c.track) === 'video') {
-      const look = { ...lookOf(c), ...change.look };
-      return isPlain(look) ? withoutLook(c) : { ...c, look };
+    let out: Clip = c;
+    if (kindOf(c.track) === 'video') {
+      if (change.look) {
+        const look = { ...lookOf(c), ...change.look };
+        out = isPlain(look) ? without(out, 'look') : { ...out, look };
+      }
+      for (const key of ['fadeIn', 'fadeOut'] as const) {
+        const v = change[key];
+        if (v === undefined) continue;
+        const frames = Math.max(0, Math.round(v));
+        out = frames ? { ...out, [key]: frames } : without(out, key);
+      }
+      if (change.graphic && c.graphic) out = { ...out, graphic: change.graphic };
+    } else if (change.volume !== undefined) {
+      out = { ...out, volume: change.volume };
     }
-    if (change.volume !== undefined && kindOf(c.track) === 'audio') return { ...c, volume: change.volume };
-    return c;
+    return out;
   });
 }
 
-function withoutLook(c: Clip): Clip {
-  const { look: _, ...rest } = c;
+function without(c: Clip, key: 'look' | 'fadeIn' | 'fadeOut'): Clip {
+  const { [key]: _, ...rest } = c;
   return rest;
 }
 

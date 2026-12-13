@@ -345,3 +345,31 @@ test('locked tracks are passed by: their clips stay exactly as they are', () => 
   assert.equal(freeTrack(list, 'audio', 300, 310, 2, ['A1', 'A2']), 3);
   assert.equal(freeTrack(list, 'video', 0, 10, 1, ['V1']), 2);
 });
+
+test('fades stay on the outer edges when a clip is cut, and restyle sets and clears them', () => {
+  const faded: Clip = { id: 1, track: 'V2', source: 1, start: 0, end: 100, at: 0, fadeIn: 10, fadeOut: 20 };
+  const halves = splitAt([faded], 40, null, ids())!;
+  assert.deepEqual(
+    halves.map((c) => [c.start, c.end, c.fadeIn, c.fadeOut]),
+    [
+      [0, 40, 10, undefined],
+      [40, 100, undefined, 20],
+    ],
+  );
+  // Covering its middle cuts it the same way.
+  const covered = place([faded], [{ id: 2, track: 'V2', source: 2, start: 0, end: 20, at: 30 }], ids());
+  assert.deepEqual(
+    covered.map((c) => [c.id, c.fadeIn, c.fadeOut]),
+    [
+      [1, 10, undefined],
+      [2, undefined, undefined],
+      [100, undefined, 20],
+    ],
+  );
+  const plain = restyle([faded], [1], { fadeIn: 0, fadeOut: 15.4 })[0];
+  assert.equal('fadeIn' in plain, false);
+  assert.equal(plain.fadeOut, 15);
+  // Sound has no fades.
+  const sound: Clip = { id: 3, track: 'A1', source: 1, start: 0, end: 10, at: 0 };
+  assert.equal(restyle([sound], [3], { fadeIn: 5 })[0].fadeIn, undefined);
+});

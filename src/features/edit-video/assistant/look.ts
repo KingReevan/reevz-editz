@@ -6,6 +6,8 @@
 // dozen small frames to find a moment, then a few large ones of a short stretch to check it.
 import { videoFrame } from '$lib/core/media';
 import type { ToolImage } from '$lib/agent/types';
+import { textAt, type Graphic } from '../graphic';
+import { drawGraphic } from '../graphicDraw';
 import { layersAt, type EditView, type FileInfo } from './read';
 
 /** FFmpeg runs at once while fetching frames. */
@@ -39,6 +41,11 @@ function remembered(key: string, make: () => Promise<ImageBitmap>): Promise<Imag
   made.catch(() => cache.delete(key));
   while (cache.size > CACHE_SIZE) cache.delete(cache.keys().next().value!);
   return made;
+}
+
+/** Graphic `g` at `seconds` into it (a timer counts), `w`×`h` pixels. */
+export function graphicFrame(g: Graphic, seconds: number, w: number, h: number, fps: number): Promise<HTMLCanvasElement> {
+  return drawGraphic(g, textAt(g, Math.round(seconds * fps), fps), w, h);
 }
 
 /** The picture of `file` at `seconds`, at most `width` pixels wide. */
@@ -130,25 +137,26 @@ export async function editFrame(
   const canvas = document.createElement('canvas');
   canvas.width = Math.round(width);
   canvas.height = Math.round(H * k);
-  const g = canvas.getContext('2d')!;
-  g.fillStyle = '#000';
-  g.fillRect(0, 0, canvas.width, canvas.height);
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
   for (const layer of layersAt(v, f)) {
     const file = fileOf(layer.file.id);
     if (!file) continue;
     // As the viewer places it: fitted inside the frame, then scaled and moved by its look.
-    const sw = file.width || W;
-    const sh = file.height || H;
+    const g = layer.clip.graphic;
+    const sw = g?.width || file.width || W;
+    const sh = g?.height || file.height || H;
     const fit = Math.min(W / sw, H / sh) * layer.look.scale;
     const w = sw * fit * k;
     const h = sh * fit * k;
     const cx = canvas.width / 2 + layer.look.x * canvas.width;
     const cy = canvas.height / 2 + layer.look.y * canvas.height;
-    const image = await frameOf(file, layer.seconds, w);
-    g.globalAlpha = Math.max(0, Math.min(1, layer.look.opacity));
-    g.drawImage(image, cx - w / 2, cy - h / 2, w, h);
+    const image = g ? await graphicFrame(g, layer.seconds, w, h, v.format.fps) : await frameOf(file, layer.seconds, w);
+    ctx.globalAlpha = Math.max(0, Math.min(1, layer.look.opacity * layer.fade));
+    ctx.drawImage(image, cx - w / 2, cy - h / 2, w, h);
   }
-  g.globalAlpha = 1;
+  ctx.globalAlpha = 1;
   return canvas;
 }
 

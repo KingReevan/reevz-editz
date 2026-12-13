@@ -5,27 +5,46 @@
 // - Looking: get_timeline, look_at_file, look_at_timeline, find_moments, transcribe.
 // - Editing: split_clips, delete_ranges, delete_clips, place_media, move_clips, trim_clip,
 //   style_clips, set_track.
-// - Other: show_user (playhead and selection), export_video (through the save window).
+// - Graphics Claude draws as SVG (titles, icons, timers: see graphic.ts): make_graphic,
+//   change_graphic. Each returns a frame of the edit with it, to check.
+// - Other: show_user (playhead and selection), import_media (through the Open window: the user
+//   chooses), export_video (through the save window).
 //
 // Times in and out are seconds; clips and files are named by their numbers in get_timeline.
 import { assistantSettings } from '$lib/agent/settings.svelte';
 import type { AgentTool, ToolContext, ToolOutput } from '$lib/agent/types';
-import { dirName, joinPath, pickSavePath, stem } from '$lib/core/files';
+import type { Schema } from '$lib/agent/schema';
+import { errorMessage } from '$lib/core/errors';
+import { AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, dirName, joinPath, pickFiles, pickSavePath, stem } from '$lib/core/files';
 import { clamp, clock, fileSize } from '$lib/core/format';
 import type { JobEvent, RunningJob } from '$lib/core/jobs';
 import { findMoments, transcribeSpeech, type MomentKind, type Moments, type SpokenWord } from '$lib/core/media';
 import { startExport } from '../api';
+import { MAX_TIMER, placeAt, SPOTS, TIMER_FIELD, TIMER_FORMATS, type Graphic, type Spot, type Timer, type TimerFormat } from '../graphic';
+import { cleanSvg, MAX_SVG } from '../graphicDraw';
 import type { EditVideoState, Media } from '../state.svelte';
 import * as tl from '../timeline';
-import type { Clip, Track } from '../timeline';
-import { boxFor, cellSize, editFrame, frameOf, inTurn, onFrame, sheet, spread, type Cell } from './look';
-import { describe, frameAt, layersAt, lookText, num, onTimeline, phrases, placementText, type EditView, type FileInfo } from './read';
+import type { Clip, Look, Track } from '../timeline';
+import { boxFor, cellSize, editFrame, frameOf, graphicFrame, inTurn, onFrame, sheet, spread, type Cell, type Sheet } from './look';
+import { describe, fileLine, frameAt, layersAt, lookText, num, onTimeline, phrases, placementText, type EditView, type FileInfo } from './read';
 
 type PathedFile = FileInfo & { path: string; url: string };
 
 export function fileOf(m: Media): PathedFile {
   const i = m.info;
-  return { id: m.id, name: i.name, kind: i.kind, duration: i.duration, width: i.width, height: i.height, fps: i.fps, hasAudio: i.hasAudio, path: i.path, url: m.url };
+  return {
+    id: m.id,
+    name: i.name,
+    kind: i.kind,
+    duration: i.duration,
+    width: i.width,
+    height: i.height,
+    fps: i.fps,
+    hasAudio: i.hasAudio,
+    path: i.path,
+    url: m.url,
+    ...(m.graphic ? { graphic: m.graphic } : {}),
+  };
 }
 
 /** The edit as the assistant reads it. */
@@ -60,6 +79,66 @@ const fail = (text: string): ToolOutput => ({ text, error: true });
 
 const TRACK = /^[VA][1-9][0-9]?$/;
 
+/** Where a picture goes in the frame, as make_graphic and style_clips take it. */
+interface SpotInput {
+  spot?: Spot;
+  width?: number;
+  height?: number;
+  margin?: number;
+  x?: number;
+  y?: number;
+  scale?: number;
+  opacity?: number;
+  fade_in?: number;
+  fade_out?: number;
+}
+
+const PLACE_PROPS: Record<keyof SpotInput, Schema> = {
+  spot: { type: 'string', enum: [...SPOTS] },
+  width: { type: 'number', minimum: 0.01, maximum: 2 },
+  height: { type: 'number', minimum: 0.01, maximum: 2 },
+  margin: { type: 'number', minimum: 0, maximum: 0.45 },
+  x: { type: 'number', minimum: -2, maximum: 2 },
+  y: { type: 'number', minimum: -2, maximum: 2 },
+  scale: { type: 'number', minimum: 0.02, maximum: 3 },
+  opacity: { type: 'number', minimum: 0, maximum: 1 },
+  fade_in: { type: 'number', minimum: 0, maximum: 600 },
+  fade_out: { type: 'number', minimum: 0, maximum: 600 },
+};
+
+const PLACE_HELP =
+  'Where it goes: `spot` (top-left, top, top-right, left, center, right, bottom-left, bottom, bottom-right) puts it in ' +
+  'that part of the frame, `margin` (share of the frame\'s height, default 0.04) from the edges; `width` (share of the ' +
+  'frame\'s width) or `height` (share of its height) sets its size (with both, it fits in both). Or x, y and scale as ' +
+  'style_clips takes them. opacity 0–1. fade_in and fade_out: seconds it takes to fade in at its start and out at its end.';
+
+interface TimerInput {
+  mode: Timer['mode'];
+  from: number;
+  format?: TimerFormat;
+}
+
+const TIMER_SCHEMA: Schema = {
+  type: 'object',
+  properties: {
+    mode: { type: 'string', enum: ['down', 'up'] },
+    from: { type: 'number', minimum: 0, maximum: MAX_TIMER },
+    format: { type: 'string', enum: [...TIMER_FORMATS] },
+  },
+  required: ['mode', 'from'],
+  additionalProperties: false,
+};
+
+const timerOf = (t: TimerInput): Timer => ({ mode: t.mode, from: t.from, format: t.format ?? (t.from >= 3600 ? 'h:mm:ss' : 'm:ss') });
+
+/** The files the Open window offers. */
+const OPEN_FILTERS = [
+  { name: 'Videos, pictures and songs', extensions: [...VIDEO_EXTENSIONS, ...IMAGE_EXTENSIONS, ...AUDIO_EXTENSIONS] },
+  { name: 'Picture', extensions: IMAGE_EXTENSIONS },
+  { name: 'Video', extensions: VIDEO_EXTENSIONS },
+  { name: 'Sound', extensions: AUDIO_EXTENSIONS },
+];
+
 /** A list shortened to `most` lines, saying how many were left out. */
 function capped(lines: string[], most = 150): string[] {
   return lines.length <= most ? lines : [...lines.slice(0, most), `  … and ${lines.length - most} more`];
@@ -92,6 +171,43 @@ export function editVideoTools(s: EditVideoState): AgentTool[] {
     return placementText(p.length ? p : onTimeline(v, file, a, b));
   };
   const transcripts = new Map<string, SpokenWord[]>();
+
+  /** Look `base` changed as `i` says, for a picture of shape `w`×`h`. */
+  const lookFrom = (i: SpotInput, w: number, h: number, base: Look): Look => {
+    const { width: W, height: H } = s.format;
+    let { x, y, scale, opacity } = { ...base, ...Object.fromEntries((['x', 'y', 'scale', 'opacity'] as const).filter((k) => i[k] !== undefined).map((k) => [k, i[k]])) };
+    if (i.spot || i.width || i.height) {
+      // The size asked for, or else the size it is now.
+      const fit = Math.min(W / w, H / h);
+      const sizing = i.width || i.height ? { width: i.width, height: i.height } : { width: (scale * fit * w) / W };
+      const placed = placeAt(W, H, w, h, { spot: i.spot ?? 'center', margin: i.margin, ...sizing });
+      scale = placed.scale;
+      if (i.spot) ({ x, y } = placed);
+    }
+    return { x, y, scale, opacity };
+  };
+
+  /** A frame of the edit in the middle of clip `c`, where it shows (unless it fades for longer), to check it. */
+  const frameWith = async (c: Clip, signal: AbortSignal): Promise<Sheet> => {
+    const f = c.at + Math.floor(tl.clipLength(c) / 2);
+    const aspect = s.format.width / s.format.height;
+    const { w } = cellSize(aspect, boxFor(1));
+    const files = new Map(s.media.map((m) => [m.id, fileOf(m)]));
+    const [canvas] = await inTurn([f], (frame) => editFrame(viewOf(s), frame, w, (id) => files.get(id)), signal);
+    return sheet([{ image: canvas, label: `The edit at ${num(f / fps())} s` }], aspect);
+  };
+
+  /** Whether graphic `g` can be drawn (a broken SVG fails here, not in the export), or why not. */
+  const drawable = async (g: Graphic): Promise<string | null> => {
+    if (g.timer && !g.svg.includes(TIMER_FIELD)) return `A timer needs ${TIMER_FIELD} in a <text> of the SVG, where the time goes.`;
+    if (!g.timer && g.svg.includes(TIMER_FIELD)) return `The SVG has ${TIMER_FIELD} in it but there is no timer: give timer, or take ${TIMER_FIELD} out.`;
+    try {
+      await graphicFrame(g, 0, Math.min(400, g.width), Math.min(400, g.height), fps());
+      return null;
+    } catch {
+      return 'The SVG could not be drawn as a picture. Check it is a complete, self-contained SVG (no outside files or fonts).';
+    }
+  };
 
   const getTimeline: AgentTool<Record<string, never>> = {
     name: 'get_timeline',
@@ -138,6 +254,22 @@ export function editVideoTools(s: EditVideoState): AgentTool[] {
       const m = media(i.media_id);
       if (!m) return fail(`There is no media ${i.media_id}.`);
       const f = fileOf(m);
+      if (m.graphic) {
+        const g = m.graphic;
+        const aspect = g.width / g.height;
+        const { w, h } = cellSize(aspect, boxFor(1));
+        const drawn = await graphicFrame(g, 0, w, h, fps());
+        // On grey squares, so what is see-through shows.
+        const canvas = document.createElement('canvas');
+        [canvas.width, canvas.height] = [drawn.width, drawn.height];
+        const ctx = canvas.getContext('2d')!;
+        for (let y = 0; y < canvas.height; y += 16) for (let x = 0; x < canvas.width; x += 16) {
+          ctx.fillStyle = (x + y) % 32 ? '#9a9a9a' : '#6e6e6e';
+          ctx.fillRect(x, y, 16, 16);
+        }
+        ctx.drawImage(drawn, 0, 0);
+        return { text: `The graphic "${f.name}" (media ${f.id}) on grey squares, where it is see-through. On the timeline each clip has its own copy, which change_graphic changes.`, images: [sheet([{ image: canvas, label: f.name }], aspect)] };
+      }
       if (f.kind === 'audio') return fail(`"${f.name}" is sound only. Use find_moments or transcribe to learn about it.`);
       let times: number[];
       if (f.kind === 'image') times = [0];
@@ -533,7 +665,9 @@ export function editVideoTools(s: EditVideoState): AgentTool[] {
       if (f.kind === 'audio' || (f.kind === 'video' && f.hasAudio && i.with_sound !== false)) targets.push(tl.trackName('audio', n));
       const locked = targets.filter((t) => s.isLocked(t));
       if (locked.length) return fail(`${locked.join(' and ')} ${locked.length > 1 ? 'are' : 'is'} locked.${f.kind === 'video' ? ' Use another track number, or with_sound false if only the sound track is locked.' : ''}`);
-      const adding: Clip[] = targets.map((t) => ({ id: s.ids.clip(), track: t, source: m.id, start, end, at: atF }));
+      // A graphic brings its drawing, and goes where it was made to go.
+      const drawn = m.graphic ? { graphic: m.graphic, ...(m.place && !tl.isPlain(m.place) ? { look: m.place } : {}) } : {};
+      const adding: Clip[] = targets.map((t) => ({ id: s.ids.clip(), track: t, source: m.id, start, end, at: atF, ...drawn }));
       const clips = i.mode === 'insert' ? tl.insertAt(s.clips, adding, atF, s.ids) : tl.place(s.clips, adding, s.ids);
       s.change({ clips });
       const part = f.kind === 'image' ? `for ${num((end - start) / fps())} s` : `(${num(start / fps())}–${num(end / fps())} s of it)`;
@@ -621,22 +755,21 @@ export function editVideoTools(s: EditVideoState): AgentTool[] {
     },
   };
 
-  const styleClips: AgentTool<{ clip_ids: number[]; x?: number; y?: number; scale?: number; opacity?: number; volume?: number }> = {
+  const styleClips: AgentTool<SpotInput & { clip_ids: number[]; volume?: number }> = {
     name: 'style_clips',
     kind: 'edit',
     description:
-      'Change where pictures sit in the frame, or how loud sound clips are. Pictures (V tracks): x and y move the centre by ' +
-      'fractions of the frame\'s width and height (0, 0 is centred; x 0.25 is a quarter of the width to the right; y grows ' +
-      'downwards), scale 1 fits the whole picture inside the frame (0.25 makes a small corner picture), opacity 0–1. Sound ' +
-      '(A tracks): volume 0–1, where 1 is as recorded. Only the values you give change.',
+      'Change where pictures sit in the frame, how they fade, or how loud sound clips are. Pictures (V tracks): x and y move ' +
+      'the centre by fractions of the frame\'s width and height (0, 0 is centred; x 0.25 is a quarter of the width to the ' +
+      'right; y grows downwards), scale 1 fits the whole picture inside the frame (0.25 makes a small corner picture), ' +
+      'opacity 0–1; or `spot` with `width`/`height`/`margin` to put it in a part of the frame at a size (see make_graphic). ' +
+      'fade_in and fade_out: seconds a picture takes to fade in at its start and out at its end (0 for none). Sound (A ' +
+      'tracks): volume 0–1, where 1 is as recorded. Only the values you give change.',
     input_schema: {
       type: 'object',
       properties: {
         clip_ids: { type: 'array', items: { type: 'integer' }, minItems: 1 },
-        x: { type: 'number', minimum: -2, maximum: 2 },
-        y: { type: 'number', minimum: -2, maximum: 2 },
-        scale: { type: 'number', minimum: 0.05, maximum: 3 },
-        opacity: { type: 'number', minimum: 0, maximum: 1 },
+        ...PLACE_PROPS,
         volume: { type: 'number', minimum: 0, maximum: 1 },
       },
       required: ['clip_ids'],
@@ -646,17 +779,209 @@ export function editVideoTools(s: EditVideoState): AgentTool[] {
     async run(i) {
       const why = blocked(i.clip_ids);
       if (why) return fail(why);
-      const look = Object.fromEntries((['x', 'y', 'scale', 'opacity'] as const).filter((k) => i[k] !== undefined).map((k) => [k, i[k]]));
-      const hasLook = Object.keys(look).length > 0;
-      if (!hasLook && i.volume === undefined) return fail('Give at least one of x, y, scale, opacity or volume.');
+      const placing = (['spot', 'width', 'height', 'x', 'y', 'scale', 'opacity'] as const).some((k) => i[k] !== undefined);
+      const fading = i.fade_in !== undefined || i.fade_out !== undefined;
+      if (!placing && !fading && i.volume === undefined) return fail('Give at least one of spot, width, height, x, y, scale, opacity, fade_in, fade_out or volume.');
       const chosen = s.clips.filter((c) => i.clip_ids.includes(c.id));
       const pictures = chosen.filter((c) => tl.kindOf(c.track) === 'video');
       const sounds = chosen.filter((c) => tl.kindOf(c.track) === 'audio');
-      if (hasLook && !pictures.length) return fail('Those are sound clips: x, y, scale and opacity are for pictures.');
+      if ((placing || fading) && !pictures.length) return fail('Those are sound clips: placing, opacity and fades are for pictures.');
       if (i.volume !== undefined && !sounds.length) return fail('Those are pictures: volume is for sound clips (on A tracks).');
-      s.change({ clips: tl.restyle(s.clips, i.clip_ids, { look: hasLook ? look : undefined, volume: i.volume }) });
-      const after = pictures.map((c) => `clip ${c.id}: ${lookText(tl.lookOf(clipOf(c.id)!))}`).concat(sounds.map((c) => `clip ${c.id}: volume ${num(tl.volumeOf(clipOf(c.id)!))}`));
+      let clips = s.clips;
+      for (const c of pictures) {
+        const [w, h] = s.sizeOf(c);
+        clips = tl.restyle(clips, [c.id], {
+          look: placing ? lookFrom(i, w, h, tl.lookOf(c)) : undefined,
+          fadeIn: i.fade_in !== undefined ? frameAt(i.fade_in, fps()) : undefined,
+          fadeOut: i.fade_out !== undefined ? frameAt(i.fade_out, fps()) : undefined,
+        });
+      }
+      if (i.volume !== undefined) clips = tl.restyle(clips, sounds.map((c) => c.id), { volume: i.volume });
+      s.change({ clips });
+      const after = pictures
+        .map((c) => {
+          const now = clipOf(c.id)!;
+          const [fadeIn, fadeOut] = tl.fadesOf(now);
+          return `clip ${c.id}: ${lookText(tl.lookOf(now))}${fadeIn || fadeOut ? `; fades in ${num(fadeIn / fps())} s, out ${num(fadeOut / fps())} s` : ''}`;
+        })
+        .concat(sounds.map((c) => `clip ${c.id}: volume ${num(tl.volumeOf(clipOf(c.id)!))}`));
       return { text: `Done.\n${after.join('\n')}`, note: 'Restyled' };
+    },
+  };
+
+  type MakeInput = SpotInput & { name: string; svg: string; timer?: TimerInput; at: number; length?: number; track?: string };
+  const makeGraphic: AgentTool<MakeInput> = {
+    name: 'make_graphic',
+    kind: 'edit',
+    description:
+      'Draw a graphic and put it on the timeline: a title, a label, an icon, a logo-like badge, a lower third, a big timer. ' +
+      'You draw it as one self-contained SVG with a viewBox (its shape); the edit shows it over the video like a picture ' +
+      'and it is in the export. It can only use fonts on the user\'s computer (Segoe UI, Arial, Arial Black, Impact, ' +
+      'Bahnschrift, Consolas, Georgia, Verdana, Segoe UI Emoji…) and no outside files: draw icons with shapes and paths. ' +
+      'For a timer, give `timer` (mode "down" to 0 or "up", `from` in seconds, `format`) and put the text {timer} in a ' +
+      '<text> where the time goes; it counts from the clip\'s start. Goes at timeline second `at` for `length` seconds ' +
+      '(default 5; a countdown: its start plus one second, so 0 shows at the end), on `track` (default: the lowest V track ' +
+      'from V2 up that is free then). ' +
+      PLACE_HELP +
+      ' Returns a frame of the edit with it: check it looks right, and fix it with change_graphic or style_clips.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', minLength: 1, maxLength: 60, description: 'A short name, shown on its clip.' },
+        svg: { type: 'string', minLength: 20, maxLength: MAX_SVG },
+        timer: TIMER_SCHEMA,
+        at: { type: 'number', minimum: 0 },
+        length: { type: 'number', minimum: 0.05, maximum: 36000 },
+        track: { type: 'string', maxLength: 3 },
+        ...PLACE_PROPS,
+      },
+      required: ['name', 'svg', 'at'],
+      additionalProperties: false,
+    },
+    label: (i) => `Made ${i.timer ? 'a timer' : `"${i.name}"`} at ${num(i.at)} s`,
+    async run(i, ctx) {
+      let clean;
+      try {
+        clean = cleanSvg(i.svg);
+      } catch (e) {
+        return fail(errorMessage(e));
+      }
+      const timer = i.timer ? timerOf(i.timer) : undefined;
+      const g: Graphic = { name: i.name.trim(), svg: clean.svg, width: clean.width, height: clean.height, ...(timer ? { timer } : {}) };
+      const problem = await drawable(g);
+      if (problem) return fail(problem);
+
+      const atF = frameAt(i.at, fps());
+      const length = Math.max(1, frameAt(i.length ?? (timer?.mode === 'down' ? timer.from + 1 : 5), fps()));
+      const endF = atF + length;
+      let track: Track;
+      if (i.track) {
+        if (!TRACK.test(i.track) || i.track[0] !== 'V') return fail(`"${i.track}" isn't a picture track: use V1, V2….`);
+        if (s.isLocked(i.track)) return fail(`${i.track} is locked.`);
+        track = i.track;
+      } else {
+        let n = 2;
+        const free = (t: Track) => !s.isLocked(t) && !s.clips.some((c) => c.track === t && c.at < endF && tl.clipEnd(c) > atF);
+        while (n <= s.videoTracks.length && !free(tl.trackName('video', n))) n++;
+        track = tl.trackName('video', n);
+      }
+      const look = lookFrom(i, g.width, g.height, tl.PLAIN);
+      const m = s.addGraphic(g, look);
+      const fadeIn = i.fade_in ? Math.min(length, frameAt(i.fade_in, fps())) : 0;
+      const fadeOut = i.fade_out ? Math.min(length, frameAt(i.fade_out, fps())) : 0;
+      const clip: Clip = {
+        id: s.ids.clip(),
+        track,
+        source: m.id,
+        start: 0,
+        end: length,
+        at: atF,
+        graphic: g,
+        ...(tl.isPlain(look) ? {} : { look }),
+        ...(fadeIn ? { fadeIn } : {}),
+        ...(fadeOut ? { fadeOut } : {}),
+      };
+      s.change({ clips: tl.place(s.clips, [clip], s.ids) });
+      const hidden = s.isOff(track) ? ` ${track} is hidden, so it won't show until the user shows it.` : '';
+      const out = edited(`Made "${g.name}" (media ${m.id}) at ${num(atF / fps())}–${num(endF / fps())} s on ${track}: clip ${clip.id}.${hidden}`);
+      return { ...out, images: [await frameWith(clip, ctx.signal)] };
+    },
+  };
+
+  type ChangeInput = { clip_ids: number[]; svg?: string; name?: string; timer?: Partial<TimerInput>; remove_timer?: boolean };
+  const changeGraphic: AgentTool<ChangeInput> = {
+    name: 'change_graphic',
+    kind: 'edit',
+    description:
+      'Change graphics you made, on clips `clip_ids`: a new `svg` (the whole drawing again, with the same rules as ' +
+      'make_graphic), a new `name`, `timer` changes (mode, from, format: only those given change; a graphic without a timer ' +
+      'needs mode and from, and {timer} in its SVG), or remove_timer. Where they sit, their size and fades are style_clips; ' +
+      'an SVG of another shape keeps its scale, so it can grow past the frame\'s edge: place it again if so. ' +
+      'Returns a frame of the edit with the first of them.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        clip_ids: { type: 'array', items: { type: 'integer' }, minItems: 1 },
+        svg: { type: 'string', minLength: 20, maxLength: MAX_SVG },
+        name: { type: 'string', minLength: 1, maxLength: 60 },
+        timer: { ...TIMER_SCHEMA, required: [] } as Schema,
+        remove_timer: { type: 'boolean' },
+      },
+      required: ['clip_ids'],
+      additionalProperties: false,
+    },
+    label: (i) => `Changed graphic clip${i.clip_ids.length > 1 ? 's' : ''} ${i.clip_ids.join(', ')}`,
+    async run(i, ctx) {
+      const why = blocked(i.clip_ids);
+      if (why) return fail(why);
+      if (!i.svg && !i.name && !i.timer && !i.remove_timer) return fail('Give svg, name, timer or remove_timer.');
+      const chosen = s.clips.filter((c) => i.clip_ids.includes(c.id));
+      const plain = chosen.filter((c) => !c.graphic);
+      if (plain.length) return fail(`Clip ${plain.map((c) => c.id).join(', ')} ${plain.length > 1 ? "aren't graphics" : "isn't a graphic"}: change_graphic only changes graphics made with make_graphic.`);
+      let clean = null;
+      if (i.svg) {
+        try {
+          clean = cleanSvg(i.svg);
+        } catch (e) {
+          return fail(errorMessage(e));
+        }
+      }
+      // Clips that showed the same graphic still do.
+      const made = new Map<Graphic, Graphic>();
+      for (const c of chosen) {
+        const old = c.graphic!;
+        if (made.has(old)) continue;
+        let timer = i.remove_timer ? undefined : old.timer;
+        if (i.timer && !i.remove_timer) {
+          const mode = i.timer.mode ?? timer?.mode;
+          const from = i.timer.from ?? timer?.from;
+          if (!mode || from === undefined) return fail(`Clip ${c.id} has no timer: a new one needs mode and from.`);
+          timer = timerOf({ mode, from, format: i.timer.format ?? timer?.format });
+        }
+        const g: Graphic = {
+          name: i.name?.trim() || old.name,
+          svg: clean?.svg ?? old.svg,
+          width: clean?.width ?? old.width,
+          height: clean?.height ?? old.height,
+          ...(timer ? { timer } : {}),
+        };
+        const problem = await drawable(g);
+        if (problem) return fail(`Clip ${c.id}: ${problem}`);
+        made.set(old, g);
+      }
+      let clips = s.clips;
+      for (const [old, g] of made) clips = tl.restyle(clips, chosen.filter((c) => c.graphic === old).map((c) => c.id), { graphic: g });
+      s.change({ clips });
+      const out = edited(`Changed ${chosen.length} graphic clip${chosen.length > 1 ? 's' : ''}.`);
+      return { ...out, images: [await frameWith(clipOf(chosen[0].id)!, ctx.signal)] };
+    },
+  };
+
+  const importMedia: AgentTool<{ why: string }> = {
+    name: 'import_media',
+    kind: 'other',
+    description:
+      'Ask the user to choose files to add to the media pool (videos, pictures such as their logo, songs). Opens the Open ' +
+      'window with `why` as its title; the user picks files or closes it. You never see their folders, only what they ' +
+      'choose. Use it when the request needs a file of theirs that isn\'t in the media pool; then put it on the timeline.',
+    input_schema: {
+      type: 'object',
+      properties: { why: { type: 'string', minLength: 1, maxLength: 80, description: 'A short title for the window, such as "Choose your logo".' } },
+      required: ['why'],
+      additionalProperties: false,
+    },
+    label: (i) => i.why,
+    async run(i, ctx) {
+      ctx.progress('Waiting for you to choose files…');
+      const empty = !s.clips.length;
+      const paths = await pickFiles(i.why, OPEN_FILTERS);
+      if (!paths.length) return { text: 'The user closed the window without choosing a file.', note: 'Nothing chosen' };
+      const added = await s.import(paths);
+      if (!added.length) return fail("The files couldn't be read: they may not be videos, pictures or songs this editor reads.");
+      const lines = added.map((m) => `  ${fileLine(fileOf(m))}`).join('\n');
+      const placed = empty ? ' The timeline was empty, so they were also put on it.' : ' They are in the media pool, not yet on the timeline.';
+      const out = edited(`Imported ${added.length} file${added.length > 1 ? 's' : ''}:\n${lines}\n${placed.trim()}`);
+      return { ...out, note: `Imported ${added.map((m) => m.info.name).join(', ')}` };
     },
   };
 
@@ -712,7 +1037,12 @@ export function editVideoTools(s: EditVideoState): AgentTool[] {
       const picked = await pickSavePath('Export video', exportPath(s), [{ name: 'MP4 video', extensions: ['mp4'] }]);
       if (!picked) return { text: 'The user closed the save window: nothing was exported.', note: 'Not exported' };
       const path = /\.mp4$/i.test(picked) ? picked : `${picked}.mp4`;
-      const result = await runJob((onEvent) => startExport(s.exportRequest(path), onEvent), ctx, 'Exporting');
+      ctx.progress('Drawing the graphics…');
+      const request = await s.exportRequest(path, (done) => {
+        ctx.progress(`Drawing the graphics… ${Math.round(done * 100)}%`);
+        if (ctx.signal.aborted) throw new DOMException('Stopped', 'AbortError');
+      });
+      const result = await runJob((onEvent) => startExport(request, onEvent), ctx, 'Exporting');
       return {
         text: `Exported to ${result.outputPath} (${fileSize(result.sizeBytes)}, ${clock(result.duration)}).`,
         note: `Saved ${result.outputPath}`,
@@ -733,15 +1063,18 @@ export function editVideoTools(s: EditVideoState): AgentTool[] {
     moveClips,
     trimClip,
     styleClips,
+    makeGraphic,
+    changeGraphic,
     setTrack,
     showUser,
+    importMedia,
     exportVideo,
   ];
 }
 
 /** Where an export goes: beside the first video in the edit, named after it (as the Export card suggests). */
 function exportPath(s: EditVideoState): string {
-  const used = s.media.filter((m) => s.clips.some((c) => c.source === m.id));
+  const used = s.media.filter((m) => !m.graphic && s.clips.some((c) => c.source === m.id));
   const first = used.find((m) => m.info.kind === 'video') ?? used[0];
   return first ? joinPath(dirName(first.info.path), `${stem(first.info.path)}_edited.mp4`) : 'edited.mp4';
 }

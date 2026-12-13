@@ -326,6 +326,8 @@
 
   function draw() {
     theme;
+    // A graphic's small picture arrived.
+    s.graphicStillCount;
     const c = canvas;
     if (!c || !width) return;
     const { g, color, font } = setup(c, height);
@@ -481,12 +483,35 @@
         g.drawImage(strip.image, sx, sy, strip.cellWidth, strip.cellHeight, x, y, tileW, h);
       }
     }
-    const image = m?.still;
+    const image = clip.graphic ? s.graphicStill(clip.graphic) : m?.still;
     if (image && h > 20) {
       // The same picture again and again.
       const tileW = Math.max(8, (h * image.width) / image.height);
       const first = Math.max(0, Math.floor(-x0 / tileW));
       for (let k = first, x = x0 + k * tileW; x < Math.min(x1, width); k++, x += tileW) g.drawImage(image, x, y, tileW, h);
+    }
+
+    // Fades: a shaded wedge from the edge under a light ramp, rising as the picture fades in
+    // (or falling as it fades out).
+    const [fadeIn, fadeOut] = tl.fadesOf(clip);
+    for (const [edge, frames] of [
+      [x0, fadeIn],
+      [x1, fadeOut],
+    ] as const) {
+      if (!frames) continue;
+      const fx = edge + (edge === x0 ? 1 : -1) * (frames / fps) * s.zoom;
+      g.beginPath();
+      g.moveTo(edge, y);
+      g.lineTo(fx, y);
+      g.lineTo(edge, y + h);
+      g.fillStyle = 'rgb(10 9 16 / 0.55)';
+      g.fill();
+      g.beginPath();
+      g.moveTo(edge, y + h);
+      g.lineTo(fx, y);
+      g.strokeStyle = 'rgb(255 255 255 / 0.9)';
+      g.lineWidth = 1.5;
+      g.stroke();
     }
 
     if (h > 20) label(g, font, clip, m, x0, x1, y + 4);
@@ -553,8 +578,9 @@
     const lx = Math.max(x0, 0) + 6;
     const room = Math.min(x1, width) - lx - 10;
     if (room < 24) return;
-    let text = m ? `${m.info.name} · ${length}` : length;
-    if (g.measureText(text).width > room) text = shorten(g, m ? m.info.name : length, room);
+    const name = clip.graphic?.name ?? m?.info.name;
+    let text = name ? `${name} · ${length}` : length;
+    if (g.measureText(text).width > room) text = shorten(g, name ?? length, room);
     if (!text) return;
     const tw = g.measureText(text).width;
     g.fillStyle = 'rgb(10 9 16 / 0.62)';

@@ -12,7 +12,8 @@
 
   let { s, onBeforeExport }: { s: EditVideoState; onBeforeExport: () => void } = $props();
 
-  let job = $state<RunningJob<ExportResult> | null>(null);
+  /** The export under way: drawing its graphics, then the export itself. */
+  let job = $state<{ cancel: () => unknown } | null>(null);
   let stage = $state('');
   let progress = $state(0);
   let result = $state<ExportResult | null>(null);
@@ -22,7 +23,7 @@
 
   /** Named after the first video in the edit (or the first file), beside it. */
   function suggestedPath() {
-    const files = s.media.filter((m) => s.clips.some((c) => c.source === m.id));
+    const files = s.media.filter((m) => !m.graphic && s.clips.some((c) => c.source === m.id));
     const first = files.find((m) => m.info.kind === 'video') ?? files[0];
     return first ? joinPath(dirName(first.info.path), `${stem(first.info.path)}_edited.mp4`) : 'edited.mp4';
   }
@@ -38,15 +39,25 @@
     message = null;
     stage = 'Starting';
     progress = 0;
-    const running = startExport(s.exportRequest(outputPath), (e) => {
-      if (e.type === 'stage') stage = e.label;
-      else progress = e.value;
-    });
-    job = running;
+    // Cancel works while the graphics are drawn too.
+    let cancelled = false;
+    job = { cancel: () => (cancelled = true) };
     try {
+      const request = await s.exportRequest(outputPath, (done) => {
+        stage = 'Drawing the graphics';
+        progress = done;
+        if (cancelled) throw new Error('cancelled');
+      });
+      if (cancelled) throw new Error('cancelled');
+      progress = 0;
+      const running: RunningJob<ExportResult> = startExport(request, (e) => {
+        if (e.type === 'stage') stage = e.label;
+        else progress = e.value;
+      });
+      job = running;
       result = await running.result;
     } catch (e) {
-      message = isCancelled(e) ? { text: 'Export cancelled.', tone: 'info' } : { text: errorMessage(e), tone: 'error' };
+      message = cancelled || isCancelled(e) ? { text: 'Export cancelled.', tone: 'info' } : { text: errorMessage(e), tone: 'error' };
     } finally {
       job = null;
     }

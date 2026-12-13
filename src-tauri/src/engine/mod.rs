@@ -5,6 +5,7 @@ pub mod escape;
 pub mod ffmpeg;
 pub mod frames;
 pub mod moments;
+pub mod png;
 pub mod probe;
 pub mod render;
 pub mod scratch;

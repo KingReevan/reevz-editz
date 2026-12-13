@@ -3,7 +3,7 @@
 
 use std::{path::PathBuf, process::Stdio, time::Instant};
 
-use super::plan::{self, ExportRequest, Piece};
+use super::plan::{self, ExportRequest, GraphicSource, Piece, Shown};
 use crate::{
     engine::{
         ffmpeg,
@@ -95,6 +95,7 @@ fn layers(sources: &[&PathBuf], out: &PathBuf, video: Vec<Vec<Piece>>, audio: Ve
         duration: 0.0,
         video,
         audio,
+        graphics: vec![],
     }
 }
 
@@ -104,6 +105,15 @@ async fn export(req: &ExportRequest) -> (plan::Plan, probe::MediaInfo, f64) {
         sources.push(probe::probe(path.as_ref()).await.unwrap());
     }
     let out = PathBuf::from(&req.output_path);
+    if !req.graphics.is_empty() {
+        let dir = out.with_extension("graphics");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (graphics, files) = plan::graphic_files(req, req.fps, &dir).unwrap();
+        for (path, bytes) in &files {
+            std::fs::write(path, bytes).unwrap();
+        }
+        sources.extend(graphics);
+    }
     let graph_path = out.with_extension("graph.txt");
     let target = plan::Target { write_to: &out, aac_encoder: ffmpeg::aac_encoder().await, graph_path: &graph_path };
     let plan = plan::build(req, &sources, &target).unwrap();
@@ -417,4 +427,53 @@ async fn filmstrip_is_one_tiled_jpeg() {
     assert_eq!(info.kind, MediaKind::Image);
     // 4 columns × 2 rows of 32×32 pictures.
     assert_eq!((info.width, info.height), (128, 64));
+}
+
+/// A 64×64 PNG of one colour, in base64 as the UI sends it.
+async fn solid_png(name: &str, color: &str) -> String {
+    let path = scratch(name);
+    let source = format!("color=c={color}:s=64x64");
+    ffmpeg(&["-y", "-f", "lavfi", "-i", &source, "-frames:v", "1", s(&path)]).await;
+    crate::engine::png::encode(&std::fs::read(&path).unwrap())
+}
+
+#[tokio::test]
+#[ignore = "needs FFmpeg"]
+async fn a_timer_changes_on_its_frames_and_a_graphic_fades_in() {
+    let out = scratch("graphics_out.mp4");
+    // A timer of three pictures (white, grey, dark grey) for 30, 30 and 15 frames, filling the
+    // frame from 0 s; then a white still graphic from 3 s, fading in over its first second.
+    let timer = GraphicSource {
+        pictures: vec![solid_png("g_white.png", "white").await, solid_png("g_grey.png", "0x808080").await, solid_png("g_dark.png", "0x404040").await],
+        shows: vec![Shown { picture: 0, frames: 30 }, Shown { picture: 1, frames: 30 }, Shown { picture: 2, frames: 15 }],
+    };
+    let still = GraphicSource { pictures: vec![solid_png("g_white2.png", "white").await], shows: vec![] };
+    let req = ExportRequest {
+        output_path: s(&out).into(),
+        sources: vec![],
+        width: 64,
+        height: 64,
+        fps: 30.0,
+        duration: 0.0,
+        video: vec![vec![clip(0, 0.0, 0.0, 2.5), Piece { fade_in: 1.0, ..clip(1, 3.0, 0.0, 2.0) }]],
+        audio: vec![],
+        graphics: vec![timer, still],
+    };
+    let (_, info, _) = export(&req).await;
+    assert_eq!(info.kind, MediaKind::Video);
+    let y = brightness(&out).await;
+    assert_eq!(y.len(), 150, "5 s at 30 fps");
+    let near = |v: u8, want: u8| (i32::from(v) - i32::from(want)).abs() <= 6;
+    // Each picture on exactly its frames: white is 235, grey 126, dark grey 69 (video levels).
+    for (frames, want) in [(0..30, 235), (30..60, 126), (60..75, 69)] {
+        for f in frames {
+            assert!(near(y[f], want), "frame {f}: {} (wanted {want}); all: {:?}", y[f], &y[..80]);
+        }
+    }
+    // The gap before the still graphic is black.
+    assert!(near(y[80], 16), "frame 80: {}", y[80]);
+    // Fading in: black on its first frame, half way after half a second, white after a second.
+    assert!(near(y[90], 16), "frame 90: {}", y[90]);
+    assert!(near(y[105], 126), "frame 105: {}", y[105]);
+    assert!(near(y[120], 235) && near(y[149], 235), "frames 120, 149: {}, {}", y[120], y[149]);
 }

@@ -43,6 +43,7 @@
     'Cut the long pauses',
     'Remove the ums and ahs',
     'Put my logo small in the top-right corner',
+    'Add a big 10-second countdown in the corner',
     'Make a 30-second version with the best moments',
   ];
   /** What the side column shows: the editing panels, or the assistant. */

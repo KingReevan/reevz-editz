@@ -52,8 +52,16 @@ pub async fn edit_video_export(
     }
     let output = PathBuf::from(&request.output_path);
     let partial = render::partial_path(&output);
-    // Holds the filter graph of a long edit, which is too long for a command line.
+    // Holds the graphics' pictures, and the filter graph of a long edit (too long for a command line).
     let scratch = ScratchDir::new(&format!("edit-video-{job_id}"))?;
+    if !request.graphics.is_empty() {
+        job.stage("Getting the graphics ready");
+        let (graphics, files) = plan::graphic_files(&request, request.fps, scratch.path())?;
+        for (path, bytes) in &files {
+            std::fs::write(path, bytes)?;
+        }
+        sources.extend(graphics);
+    }
     let graph_path = scratch.path().join("graph.txt");
     let target = plan::Target { write_to: &partial, aac_encoder: ffmpeg::aac_encoder().await, graph_path: &graph_path };
     let plan = plan::build(&request, &sources, &target)?;

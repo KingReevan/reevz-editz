@@ -15,6 +15,16 @@ export interface ExportRequest {
   video: Piece[][];
   /** Sound tracks, all heard together. */
   audio: Piece[][];
+  /** Graphics, drawn as PNG pictures. They follow `sources`: source `sources.length + i` is graphic `i`. */
+  graphics: GraphicSource[];
+}
+
+/** A graphic, drawn at the size it shows. */
+export interface GraphicSource {
+  /** PNG pictures in base64, all the same size. */
+  pictures: string[];
+  /** For a timer: which picture shows, one after another from its start, for how many frames. Empty: the first, still. */
+  shows: { picture: number; frames: number }[];
 }
 
 /** A clip, in seconds. */
@@ -34,6 +44,9 @@ export interface Piece {
   opacity: number;
   /** How loud a sound clip is, 0–1. */
   volume: number;
+  /** Seconds a picture fades in over from its start, and out over to its end. */
+  fadeIn: number;
+  fadeOut: number;
 }
 
 export interface ExportResult {

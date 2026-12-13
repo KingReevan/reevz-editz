@@ -3,12 +3,19 @@
   // put it there, or press + to put it at the playhead on the lowest track that's free there, so
   // a picture over a video becomes an overlay on the track above it.
   //
+  // Graphics the edit draws itself (titles, timers: see graphic.ts) are in the pool too. Text and
+  // Timer add a ready-made one at the playhead, to change in the inspector; the assistant can draw
+  // any other.
+  //
   // Dragging uses pointer events rather than HTML drag and drop, which the window's own file
   // dropping takes over.
   import { clockTenths } from '$lib/core/format';
   import type { Filmstrip } from '$lib/core/media';
   import Card from '$lib/ui/Card.svelte';
   import Icon from '$lib/ui/Icon.svelte';
+  import { placeAt, type Graphic, type Placing } from './graphic';
+  import { timerGraphic, titleGraphic } from './graphicDraw';
+  import { PLAIN } from './timeline';
   import type { EditVideoState, Media } from './state.svelte';
 
   let { s, onimport }: { s: EditVideoState; onimport: () => void } = $props();
@@ -39,7 +46,15 @@
     s.dragging = null;
   }
 
+  /** Adds a ready-made graphic to the pool, placed as `where` says, and puts it at the playhead. */
+  function addGraphic(g: Graphic, where: Placing) {
+    const { width, height } = s.format;
+    const m = s.addGraphic(g, { ...PLAIN, ...placeAt(width, height, g.width, g.height, where) });
+    s.addAtPlayhead(m.id);
+  }
+
   function detail(m: Media) {
+    if (m.graphic) return m.graphic.timer ? 'Timer' : 'Graphic';
     const kind = m.info.kind === 'image' ? 'Picture' : m.info.kind === 'audio' ? 'Sound' : 'Video';
     const size = m.info.width && m.info.height ? `${m.info.width}×${m.info.height}` : '';
     const length = m.info.kind === 'image' ? '' : clockTenths(m.info.duration);
@@ -65,7 +80,15 @@
 
 <Card title="Media" icon="folder">
   {#snippet aside()}
-    <button class="btn btn-sm" onclick={onimport}><Icon name="upload" size={14} /> Import</button>
+    <div class="adds">
+      <button class="btn btn-sm btn-ghost" onclick={() => addGraphic(titleGraphic(), { spot: 'bottom', width: 0.5 })} title="Add a title at the playhead">
+        <Icon name="text" size={14} /> Text
+      </button>
+      <button class="btn btn-sm btn-ghost" onclick={() => addGraphic(timerGraphic(), { spot: 'top-right', height: 0.14 })} title="Add a timer at the playhead">
+        <Icon name="timer" size={14} /> Timer
+      </button>
+      <button class="btn btn-sm" onclick={onimport}><Icon name="upload" size={14} /> Import</button>
+    </div>
   {/snippet}
   {#if s.media.length}
     <ul class="pool">
@@ -80,7 +103,7 @@
           {onpointerup}
           onpointercancel={onpointerup}
         >
-          <span class="thumb {m.info.kind}" class:used={used.has(m.id)} title={used.has(m.id) ? 'On the timeline' : undefined}>
+          <span class="thumb {m.info.kind}" class:graphic={!!m.graphic} class:used={used.has(m.id)} title={used.has(m.id) ? 'On the timeline' : undefined}>
             {#if m.info.kind === 'image'}
               <img src={m.url} alt="" draggable="false" />
             {:else if m.filmstrip}
@@ -90,7 +113,7 @@
             {/if}
           </span>
           <span class="text">
-            <span class="name" title={m.info.path}>{m.info.name}</span>
+            <span class="name" title={m.info.path || m.info.name}>{m.info.name}</span>
             <span class="meta num">{detail(m)}</span>
           </span>
           <button class="btn btn-ghost btn-sm icon" onclick={() => s.addAtPlayhead(m.id)} title="Put it at the playhead, on the lowest track free there (above a video, it's an overlay)" aria-label="Put {m.info.name} at the playhead">
@@ -119,6 +142,14 @@
 {/if}
 
 <style>
+  .adds {
+    display: flex;
+    gap: 4px;
+  }
+  .thumb.graphic img {
+    object-fit: contain;
+    background: repeating-conic-gradient(rgb(128 128 128 / 0.18) 0 25%, transparent 0 50%) 0 0 / 10px 10px;
+  }
   .pool {
     display: grid;
     gap: 4px;

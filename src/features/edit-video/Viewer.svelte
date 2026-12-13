@@ -21,8 +21,10 @@
   import { untrack } from 'svelte';
   import { clamp, timecode } from '$lib/core/format';
   import Icon from '$lib/ui/Icon.svelte';
+  import { fadeFactor, textAt } from './graphic';
+  import { graphicUrl } from './graphicDraw';
   import * as tl from './timeline';
-  import type { Look, Run, Track } from './timeline';
+  import type { Clip, Look, Run, Track } from './timeline';
   import type { EditVideoState } from './state.svelte';
 
   let { s, onpick }: { s: EditVideoState; onpick: () => void } = $props();
@@ -167,6 +169,8 @@
     mode = $state<'none' | 'video' | 'still'>('none');
     look = $state.raw<Look>(tl.PLAIN);
     still = $state('');
+    /** How far faded in, 0–1, where its clip fades in or out. */
+    fade = $state(1);
 
     constructor(track: Track) {
       this.track = track;
@@ -253,8 +257,9 @@
         continue;
       }
       layer.look = tl.lookOf(clip);
+      layer.fade = peek ? 1 : fadeAt(clip, f);
       if (m.info.kind === 'image') {
-        layer.still = m.url;
+        layer.still = stillOf(clip, m.url, peek ? s.peek!.frame : clip.start + (f - clip.at));
         layer.mode = 'still';
         continue;
       }
@@ -408,12 +413,16 @@
       const clip = s.isOff(layer.track) ? null : tl.clipAt(s.clips, layer.track, frame);
       const m = clip ? s.mediaOf(clip.source) : undefined;
       if (clip && m?.info.kind === 'image') {
-        layer.still = m.url;
+        const still = stillOf(clip, m.url, clip.start + (frame - clip.at));
+        if (layer.still !== still) layer.still = still;
         layer.mode = 'still';
       } else {
         layer.mode = clip && lane.cur >= 0 ? 'video' : 'none';
       }
-      if (clip) layer.look = tl.lookOf(clip);
+      if (clip) {
+        layer.look = tl.lookOf(clip);
+        layer.fade = fadeAt(clip, f);
+      }
 
       const carry = carried.find((c) => c.video === layer.track && c.from <= frame && frame < c.to);
       const sound = carry && layer.mode === 'video' ? tl.clipAt(s.clips, carry.audio, frame) : null;
@@ -490,6 +499,17 @@
     if (el.playbackRate !== rate) el.playbackRate = rate;
   }
 
+  /** What a still clip shows at its source frame `frame`: its picture, or its graphic then (a timer counts). */
+  function stillOf(clip: Clip, url: string, frame: number): string {
+    return clip.graphic ? graphicUrl(clip.graphic, textAt(clip.graphic, Math.max(0, frame), s.fps)) : url;
+  }
+
+  /** How far clip `clip` is faded in at timeline frame `f`. */
+  function fadeAt(clip: Clip, f: number): number {
+    const [fadeIn, fadeOut] = tl.fadesOf(clip);
+    return fadeIn || fadeOut ? fadeFactor(tl.clipLength(clip), fadeIn, fadeOut, f - clip.at) : 1;
+  }
+
   function placed(look: Look) {
     return `translate(${look.x * 100}%, ${look.y * 100}%) scale(${look.scale})`;
   }
@@ -501,12 +521,10 @@
     if (s.playing || full || !box.w) return null;
     const f = s.playheadFrame;
     const clip = s.selectedPictures.findLast((c) => !s.isOff(c.track) && c.at <= f && f < tl.clipEnd(c));
-    const m = clip ? s.mediaOf(clip.source) : undefined;
-    if (!clip || !m) return null;
+    if (!clip || !s.mediaOf(clip.source)) return null;
     const look = tl.lookOf(clip);
     const { width, height } = s.format;
-    const sw = m.info.width || width;
-    const sh = m.info.height || height;
+    const [sw, sh] = s.sizeOf(clip);
     const fit = Math.min(width / sw, height / sh) * look.scale * (box.w / width);
     const [w, h] = [sw * fit, sh * fit];
     const cx = box.w / 2 + look.x * box.w;
@@ -610,7 +628,7 @@
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
       <div class="frame" style:width="{box.w}px" style:height="{box.h}px" onclick={toggle}>
         {#each layers as layer (layer)}
-          <div class="layer" style:transform={placed(layer.look)} style:opacity={layer.look.opacity}>
+          <div class="layer" style:transform={placed(layer.look)} style:opacity={layer.look.opacity * layer.fade}>
             {#each [0, 1] as i (i)}
               <!-- svelte-ignore a11y_media_has_caption -->
               <video

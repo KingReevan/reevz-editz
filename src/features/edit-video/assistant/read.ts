@@ -4,6 +4,7 @@
 //
 // Claude works in seconds; the edit counts whole frames. Seconds are written with up to three
 // decimals, and the seconds Claude gives back are rounded to the nearest frame (`frameAt`).
+import { fadeFactor, textAt, type Graphic } from '../graphic.ts';
 import * as tl from '../timeline.ts';
 import type { Clip, Look, Track } from '../timeline.ts';
 
@@ -17,6 +18,8 @@ export interface FileInfo {
   height: number;
   fps: number | null;
   hasAudio: boolean;
+  /** A graphic the edit draws, not a file. */
+  graphic?: Graphic;
 }
 
 export interface TrackSwitches {
@@ -96,17 +99,30 @@ export function describe(v: EditView): string {
 function clipLine(c: Clip, v: EditView): string {
   const { fps } = v.format;
   const file = v.files.find((f) => f.id === c.source);
-  const name = file ? `"${file.name}" (media ${file.id})` : `media ${c.source}`;
   const where = `${secs(c.at, fps)}–${secs(tl.clipEnd(c), fps)}`;
-  const from = file?.kind === 'image' ? 'still picture' : `from ${secs(c.start, fps)}–${secs(c.end, fps)}`;
+  const g = c.graphic;
+  const name = g ? `graphic "${g.name}" (media ${c.source})` : file ? `"${file.name}" (media ${file.id})` : `media ${c.source}`;
+  const from = g ? graphicText(g, c, fps) : file?.kind === 'image' ? 'still picture' : `from ${secs(c.start, fps)}–${secs(c.end, fps)}`;
   const extra: string[] = [];
   if (tl.kindOf(c.track) === 'video') {
     const look = tl.lookOf(c);
     if (!tl.isPlain(look)) extra.push(lookText(look));
+    const [fadeIn, fadeOut] = tl.fadesOf(c);
+    if (fadeIn || fadeOut) extra.push(`fades ${[fadeIn ? `in over ${secs(fadeIn, fps)} s` : '', fadeOut ? `out over ${secs(fadeOut, fps)} s` : ''].filter(Boolean).join(', ')}`);
   } else if (tl.volumeOf(c) !== 1) {
     extra.push(`volume ${num(tl.volumeOf(c))}`);
   }
   return `clip ${c.id}: ${where} ← ${name} ${from}${extra.length ? `; ${extra.join('; ')}` : ''}`;
+}
+
+/** What a graphic clip shows: its shape, and for a timer what it shows at the clip's start and end. */
+function graphicText(g: Graphic, c: Clip, fps: number): string {
+  const shape = `${num(g.width)}×${num(g.height)}`;
+  if (!g.timer) return `(${shape})`;
+  const t = g.timer;
+  const first = textAt(g, c.start, fps);
+  const last = textAt(g, Math.max(c.start, c.end - 1), fps);
+  return `(${shape}, a timer counting ${t.mode} from ${num(t.from)} s as ${t.format}; this clip shows ${first} to ${last})`;
 }
 
 export function lookText(look: Look): string {
@@ -114,6 +130,10 @@ export function lookText(look: Look): string {
 }
 
 export function fileLine(f: FileInfo): string {
+  if (f.graphic) {
+    const t = f.graphic.timer;
+    return `media ${f.id}: graphic "${f.name}" (drawn by you, ${num(f.width)}×${num(f.height)})${t ? `, a timer counting ${t.mode} from ${num(t.from)} s` : ''}`;
+  }
   if (f.kind === 'image') return `media ${f.id}: "${f.name}", picture ${f.width}×${f.height}`;
   if (f.kind === 'audio') return `media ${f.id}: "${f.name}", sound only, ${num(f.duration)} s`;
   return `media ${f.id}: "${f.name}", video ${f.width}×${f.height}${f.fps ? ` ${num(f.fps)} fps` : ''}, ${num(f.duration)} s, ${f.hasAudio ? 'with sound' : 'no sound'}`;
@@ -123,9 +143,11 @@ export function fileLine(f: FileInfo): string {
 export interface Layer {
   clip: Clip;
   file: FileInfo;
-  /** Seconds into the file (0 for a still picture). */
+  /** Seconds into the file (0 for a still picture; for a graphic, into its clip's graphic, which a timer counts). */
   seconds: number;
   look: Look;
+  /** How far faded in, 0–1. */
+  fade: number;
 }
 
 /** What shows at timeline frame `f`, bottom layer first: one clip from each picture track that isn't hidden. */
@@ -136,8 +158,10 @@ export function layersAt(v: EditView, f: number): Layer[] {
     const clip = tl.clipAt(v.clips, tl.trackName('video', i + 1), f);
     const file = clip && v.files.find((x) => x.id === clip.source);
     if (!clip || !file) return;
-    const seconds = file.kind === 'image' ? 0 : (clip.start + (f - clip.at)) / v.format.fps;
-    out.push({ clip, file, seconds, look: tl.lookOf(clip) });
+    const seconds = file.kind === 'image' && !clip.graphic ? 0 : (clip.start + (f - clip.at)) / v.format.fps;
+    const [fadeIn, fadeOut] = tl.fadesOf(clip);
+    const fade = fadeIn || fadeOut ? fadeFactor(tl.clipLength(clip), fadeIn, fadeOut, f - clip.at) : 1;
+    out.push({ clip, file, seconds, look: tl.lookOf(clip), fade });
   });
   return out;
 }

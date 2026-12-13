@@ -5,7 +5,8 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
-use super::plan::{self, encode, ExportRequest};
+use super::plan::{self, ExportRequest};
+use crate::engine::png::encode;
 use crate::{
     engine::{
         ffmpeg::{self, command, tools},
