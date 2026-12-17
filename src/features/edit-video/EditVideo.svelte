@@ -167,7 +167,7 @@
 <div class="ev">
   <header class="head">
     <h1>Edit video</h1>
-    <p>Cut, layer and mix videos, pictures and songs on tracks, then export one MP4.</p>
+    <p>Cut, layer and mix videos, pictures, text and songs on tracks, then export one MP4.</p>
   </header>
 
   {#if s.notice}
