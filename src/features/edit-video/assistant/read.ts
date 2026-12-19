@@ -4,7 +4,8 @@
 //
 // Claude works in seconds; the edit counts whole frames. Seconds are written with up to three
 // decimals, and the seconds Claude gives back are rounded to the nearest frame (`frameAt`).
-import { fadeFactor, textAt, type Graphic } from '../graphic.ts';
+import { textAt, type Graphic } from '../graphic.ts';
+import { firstLine } from '../text.ts';
 import * as tl from '../timeline.ts';
 import type { Clip, Look, Track } from '../timeline.ts';
 
@@ -103,13 +104,20 @@ function clipLine(c: Clip, v: EditView): string {
   const file = v.files.find((f) => f.id === c.source);
   const where = `${secs(c.at, fps)}–${secs(tl.clipEnd(c), fps)}`;
   const g = c.graphic;
-  const name = g ? `graphic "${g.name}" (media ${c.source})` : file ? `"${file.name}" (media ${file.id})` : `media ${c.source}`;
-  const from = g ? graphicText(g, c, fps) : file?.kind === 'image' ? 'still picture' : `from ${secs(c.start, fps)}–${secs(c.end, fps)}`;
+  const t = c.text;
+  const name = t ? `text "${firstLine(t)}"` : g ? `graphic "${g.name}" (media ${c.source})` : file ? `"${file.name}" (media ${file.id})` : `media ${c.source}`;
+  const from = t
+    ? '(a text clip the user made with the Text card, no file: its words and style are changed in the Inspector; scale 1 is its own size)'
+    : g
+      ? graphicText(g, c, fps)
+      : file?.kind === 'image'
+        ? 'still picture'
+        : `from ${secs(c.start, fps)}–${secs(c.end, fps)}`;
   const extra: string[] = [];
   if (tl.kindOf(c.track) === 'video') {
     const look = tl.lookOf(c);
     if (!tl.isPlain(look)) extra.push(lookText(look));
-    const [fadeIn, fadeOut] = tl.fadesOf(c);
+    const [fadeIn, fadeOut] = tl.fadesOf(c, fps);
     if (fadeIn || fadeOut) extra.push(`fades ${[fadeIn ? `in over ${secs(fadeIn, fps)} s` : '', fadeOut ? `out over ${secs(fadeOut, fps)} s` : ''].filter(Boolean).join(', ')}`);
   } else if (tl.volumeOf(c) !== 1) {
     extra.push(`volume ${num(tl.volumeOf(c))}`);
@@ -149,7 +157,8 @@ function fileKind(f: FileInfo): string {
 /** A picture showing at a moment of the edit. */
 export interface Layer {
   clip: Clip;
-  file: FileInfo;
+  /** Its file (or graphic); none for a text clip. */
+  file?: FileInfo;
   /** Seconds into the file (0 for a still picture; for a graphic, into its clip's graphic, which a timer counts). */
   seconds: number;
   look: Look;
@@ -163,12 +172,10 @@ export function layersAt(v: EditView, f: number): Layer[] {
   v.tracks.video.forEach((sw, i) => {
     if (sw.off) return;
     const clip = tl.clipAt(v.clips, tl.trackName('video', i + 1), f);
-    const file = clip && v.files.find((x) => x.id === clip.source);
-    if (!clip || !file) return;
-    const seconds = file.kind === 'image' && !clip.graphic ? 0 : (clip.start + (f - clip.at)) / v.format.fps;
-    const [fadeIn, fadeOut] = tl.fadesOf(clip);
-    const fade = fadeIn || fadeOut ? fadeFactor(tl.clipLength(clip), fadeIn, fadeOut, f - clip.at) : 1;
-    out.push({ clip, file, seconds, look: tl.lookOf(clip), fade });
+    const file = clip ? v.files.find((x) => x.id === clip.source) : undefined;
+    if (!clip || (!file && !clip.text)) return;
+    const seconds = !file || (file.kind === 'image' && !clip.graphic) ? 0 : (clip.start + (f - clip.at)) / v.format.fps;
+    out.push({ clip, file, seconds, look: tl.lookOf(clip), fade: tl.fadeOf(clip, f, v.format.fps) });
   });
   return out;
 }

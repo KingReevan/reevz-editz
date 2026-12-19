@@ -101,7 +101,7 @@ export function readEdit(text: string): Edit | null {
     .map((m) => tidy({ id: m.id, info: m.info, graphic: graphic(m.graphic), place: m.place }));
   const known = new Set(media.map((m) => m.id));
   const clips: Clip[] = list(d.clips)
-    .filter((c) => c && Number.isInteger(c.id) && known.has(c.source) && typeof c.track === 'string')
+    .filter((c) => c && Number.isInteger(c.id) && typeof c.track === 'string' && (known.has(c.source) || isText(c.text)))
     .map((c) => tidy({ ...c, graphic: graphic(c.graphic) }));
   const tracks: Tracks = {
     video: list(d.tracks?.video).length ? list(d.tracks.video) : [{ off: false, locked: false }],
@@ -178,6 +178,9 @@ function list(x: unknown): any[] {
 function frameOrNull(x: unknown): number | null {
   return typeof x === 'number' && Number.isInteger(x) && x >= 0 ? x : null;
 }
+
+/** A text clip's words and style, as saved: a text clip has no file. */
+const isText = (t: unknown) => !!t && typeof (t as { content?: unknown }).content === 'string';
 
 /** Without the keys that are undefined, as the editor makes them. */
 function tidy<T extends object>(o: T): T {

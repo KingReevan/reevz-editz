@@ -3,9 +3,9 @@
   // put it there, or press + to put it at the playhead on the lowest track that's free there, so
   // a picture over a video becomes an overlay on the track above it.
   //
-  // Graphics the edit draws itself (titles, timers: see graphic.ts) are in the pool too. Text and
-  // Timer add a ready-made one at the playhead, to change in the inspector; the assistant can draw
-  // any other.
+  // Graphics the edit draws itself (titles, timers: see graphic.ts) are in the pool too. Timer
+  // adds a ready-made one at the playhead, to change in the inspector; the assistant can draw any
+  // other. Words go on the video from the Text card (TextPanel.svelte).
   //
   // Dragging uses pointer events rather than HTML drag and drop, which the window's own file
   // dropping takes over.
@@ -16,7 +16,7 @@
   import Card from '$lib/ui/Card.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import { placeAt, type Graphic, type Placing } from './graphic';
-  import { timerGraphic, titleGraphic } from './graphicDraw';
+  import { timerGraphic } from './graphicDraw';
   import { PLAIN } from './timeline';
   import type { EditVideoState, Media } from './state.svelte';
 
@@ -84,9 +84,6 @@
 <Card title="Media" icon="folder">
   {#snippet aside()}
     <div class="adds">
-      <button class="btn btn-sm btn-ghost" onclick={() => addGraphic(titleGraphic(), { spot: 'bottom', width: 0.5 })} title="Add a title at the playhead">
-        <Icon name="text" size={14} /> Text
-      </button>
       <button class="btn btn-sm btn-ghost" onclick={() => addGraphic(timerGraphic(), { spot: 'top-right', height: 0.14 })} title="Add a timer at the playhead">
         <Icon name="timer" size={14} /> Timer
       </button>

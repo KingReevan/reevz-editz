@@ -4,7 +4,8 @@
 // Tracks are layers, as in any video editor:
 // - video tracks V1, V2, V3… hold pictures (videos and still images). Each one is drawn over the
 //   ones below it, so a clip on V2 covers V1 wherever it is, and can be made smaller, moved or
-//   faded (its `look`) to show what's under it: an overlay;
+//   faded (its `look`) to show what's under it: an overlay. Text clips (see text.ts) sit there
+//   too, like still pictures that carry their words instead of coming from a file;
 // - sound tracks A1, A2… are all heard together.
 //
 // Everything is counted in whole frames at the edit's frame rate, so a cut always falls between
@@ -23,12 +24,14 @@
 // A picture clip can fade in at its start and out at its end. The fades belong to its outer
 // edges: trimming keeps them, and cutting a clip in two leaves the fade in on the first part and
 // the fade out on the second. A clip can also be a graphic, which the edit draws itself (see
-// graphic.ts); it keeps its drawing with it.
+// graphic.ts), or a text (text.ts); it keeps its drawing or its words with it. A text's fades are
+// part of its style, so both parts of a cut text fade at both ends.
 //
 // Every function returns a new list, sorted by track (V1, V2…, then A1, A2…) and then by position
 // (see `tidy`). Those that change more than the clips they are given take a list of locked tracks,
 // whose clips they leave exactly as they are.
 import type { Graphic } from './graphic.ts';
+import type { TextStyle } from './text.ts';
 
 export type Kind = 'video' | 'audio';
 /** A track's name: V1, V2… for pictures, A1, A2… for sound. */
@@ -69,11 +72,13 @@ export interface Clip {
   readonly look?: Look;
   /** How loud a sound clip is, 0–1: 1 when not given. */
   readonly volume?: number;
-  /** Frames a picture takes to fade in at its start, and out at its end: none when not given. */
+  /** Frames a picture takes to fade in at its start, and out at its end: none when not given (a text clip's are in its style). */
   readonly fadeIn?: number;
   readonly fadeOut?: number;
   /** A graphic the edit draws (its source is then the graphic's entry in the media pool). */
   readonly graphic?: Graphic;
+  /** A text clip's words and style (see text.ts); its `source` is then `TEXT_SOURCE`, no file. */
+  readonly text?: TextStyle;
 }
 
 /** A stretch that plays without a jump: clips of one file that follow on in the timeline and in the file. */
@@ -123,8 +128,31 @@ export const clipLength = (c: Clip) => c.end - c.start;
 export const clipEnd = (c: Clip) => c.at + clipLength(c);
 export const lookOf = (c: Clip): Look => c.look ?? PLAIN;
 export const volumeOf = (c: Clip) => c.volume ?? 1;
-/** A clip's fades in frames, each at most its length. */
-export const fadesOf = (c: Clip): [number, number] => [Math.min(c.fadeIn ?? 0, clipLength(c)), Math.min(c.fadeOut ?? 0, clipLength(c))];
+/**
+ * A picture clip's fades in and out, in frames (perhaps part of one), as they show: a text clip's
+ * come from its style, where they are seconds, any other's are its own. Fades longer than the clip
+ * share it, so it still shows fully in its middle, as in the export (plan.rs).
+ */
+export function fadesOf(c: Clip, fps: number): [number, number] {
+  let fadeIn = Math.max(0, c.text ? c.text.fadeIn * fps : (c.fadeIn ?? 0));
+  let fadeOut = Math.max(0, c.text ? c.text.fadeOut * fps : (c.fadeOut ?? 0));
+  const length = clipLength(c);
+  if (fadeIn + fadeOut > length && fadeIn + fadeOut > 0) {
+    const k = length / (fadeIn + fadeOut);
+    [fadeIn, fadeOut] = [fadeIn * k, fadeOut * k];
+  }
+  return [fadeIn, fadeOut];
+}
+
+/** How much of picture clip `c` shows at timeline frame `f`, 0–1, as it fades in and out. */
+export function fadeOf(c: Clip, f: number, fps: number): number {
+  const [fadeIn, fadeOut] = fadesOf(c, fps);
+  const k = f - c.at;
+  let v = 1;
+  if (fadeIn > 0) v = Math.min(v, k / fadeIn);
+  if (fadeOut > 0) v = Math.min(v, (clipLength(c) - k) / fadeOut);
+  return Math.min(1, Math.max(0, v));
+}
 
 /** The first part of `c` when it is cut at source frame `end`: no fade out at the cut. */
 function firstPart(c: Clip, end: number): Clip {
@@ -462,13 +490,18 @@ export function dropTrack(clips: readonly Clip[], track: Track): Clip[] {
   );
 }
 
-/** A change to clips: where pictures sit, how loud sound is, pictures' fades (frames), a graphic's drawing. */
+/**
+ * A change to clips: where pictures sit, how loud sound is, pictures' fades (frames), a graphic's
+ * drawing, a text's words and style.
+ */
 export interface Style {
   look?: Partial<Look>;
   volume?: number;
   fadeIn?: number;
   fadeOut?: number;
   graphic?: Graphic;
+  /** Words or style of text clips (others are left alone). */
+  text?: Partial<TextStyle>;
 }
 
 /** Changes clips `ids`: each takes the parts of `change` that apply to it. */
@@ -481,11 +514,16 @@ export function restyle(clips: readonly Clip[], ids: readonly number[], change: 
         const look = { ...lookOf(c), ...change.look };
         out = isPlain(look) ? without(out, 'look') : { ...out, look };
       }
-      for (const key of ['fadeIn', 'fadeOut'] as const) {
-        const v = change[key];
-        if (v === undefined) continue;
-        const frames = Math.max(0, Math.round(v));
-        out = frames ? { ...out, [key]: frames } : without(out, key);
+      if (c.text) {
+        // A text's fades are part of its style (in seconds there): see `fadesOf`.
+        if (change.text) out = { ...out, text: { ...c.text, ...change.text } };
+      } else {
+        for (const key of ['fadeIn', 'fadeOut'] as const) {
+          const v = change[key];
+          if (v === undefined) continue;
+          const frames = Math.max(0, Math.round(v));
+          out = frames ? { ...out, [key]: frames } : without(out, key);
+        }
       }
       if (change.graphic && c.graphic) out = { ...out, graphic: change.graphic };
     } else if (change.volume !== undefined) {

@@ -74,8 +74,13 @@
       'M10 3.5 11.6 8a2 2 0 0 0 1.3 1.3l4.6 1.6-4.6 1.6a2 2 0 0 0-1.3 1.3L10 18.4l-1.6-4.6a2 2 0 0 0-1.3-1.3L2.5 11l4.6-1.6A2 2 0 0 0 8.4 8z M19 3v4 M21 5h-4 M18 17v4 M20 19h-4',
     send: 'M22 2 11 13 M22 2l-7 20-4-9-9-4z',
     timer: 'M10 2h4 M12 14l3-3 M12 6a8 8 0 1 0 0 16 8 8 0 1 0 0-16z',
-    text: 'M4 7V4h16v3 M9 20h6 M12 4v16',
     stop: 'M7 7h10v10H7z',
+    type: 'M4 7V5h16v2 M12 5v14 M9 19h6',
+    bold: 'M7 5h6a3.5 3.5 0 0 1 0 7H7z M7 12h7a3.5 3.5 0 0 1 0 7H7z',
+    italic: 'M10 5h8 M6 19h8 M14 5l-4 14',
+    alignLeft: 'M4 6h16 M4 10h10 M4 14h16 M4 18h10',
+    alignCenter: 'M4 6h16 M7 10h10 M4 14h16 M7 18h10',
+    alignRight: 'M4 6h16 M10 10h10 M4 14h16 M10 18h10',
   } as const;
 
   const FILLED = new Set<IconName>(['play', 'pause']);

@@ -14,6 +14,7 @@
   import ExportPanel from './ExportPanel.svelte';
   import InspectorPanel from './InspectorPanel.svelte';
   import MediaPanel from './MediaPanel.svelte';
+  import TextPanel from './TextPanel.svelte';
   import Timeline from './Timeline.svelte';
   import Viewer from './Viewer.svelte';
   import { Autosave } from './autosave.svelte';
@@ -22,6 +23,7 @@
   import { SYSTEM_PROMPT, contextText } from './assistant/prompt';
   import { editFrame } from './assistant/look';
   import { editVideoTools, fileOf, viewOf } from './assistant/tools';
+  import { loadTextFonts } from './textArt';
 
   let { active, project }: { active: boolean; project: ProjectData } = $props();
 
@@ -194,6 +196,9 @@
   function spotFor(paths: string[], at: Point) {
     return timeline?.spotAt(at.x, at.y, fileGroup(paths[0]) === 'audio' ? 'audio' : 'video') ?? null;
   }
+
+  // Text drawn before its font has loaded is drawn again once it has.
+  loadTextFonts().then(() => s.fontsReady++);
 
   // Leaving the screen pauses playback.
   $effect(() => {
@@ -389,6 +394,7 @@
     <!-- Both stay mounted while hidden, so an export or a request keeps going. -->
     <div class="pane edit" hidden={side !== 'edit'}>
       <MediaPanel {s} onimport={pick} onfind={find} />
+      <TextPanel {s} />
       <InspectorPanel {s} />
       <ExportPanel {s} onBeforeExport={() => viewer?.stop()} />
     </div>

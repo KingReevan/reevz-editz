@@ -89,6 +89,7 @@ fn layers(sources: &[&PathBuf], out: &PathBuf, video: Vec<Vec<Piece>>, audio: Ve
     ExportRequest {
         output_path: s(out).into(),
         sources: sources.iter().map(|p| s(p).to_owned()).collect(),
+        texts: Vec::new(),
         width: 0,
         height: 0,
         fps: 0.0,
@@ -451,6 +452,7 @@ async fn a_timer_changes_on_its_frames_and_a_graphic_fades_in() {
     let req = ExportRequest {
         output_path: s(&out).into(),
         sources: vec![],
+        texts: vec![],
         width: 64,
         height: 64,
         fps: 30.0,

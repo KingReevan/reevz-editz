@@ -142,20 +142,6 @@ export function parseClock(text: string): number | null {
   return Number.isFinite(value) && value <= MAX_TIMER ? value : null;
 }
 
-// Fades
-
-/**
- * How much of a clip shows at frame `k` of it (0 is its first), from its fades: in over its
- * first `fadeIn` frames and out over its last `fadeOut`, as FFmpeg's fade filter does (see
- * src-tauri/src/features/edit_video/plan.rs), so the preview matches the export.
- */
-export function fadeFactor(length: number, fadeIn: number, fadeOut: number, k: number): number {
-  let v = 1;
-  if (fadeIn > 0) v *= Math.min(1, Math.max(0, k / fadeIn));
-  if (fadeOut > 0) v *= Math.min(1, Math.max(0, (length - k) / fadeOut));
-  return v;
-}
-
 // Placing
 
 export type Spot = 'top-left' | 'top' | 'top-right' | 'left' | 'center' | 'right' | 'bottom-left' | 'bottom' | 'bottom-right';

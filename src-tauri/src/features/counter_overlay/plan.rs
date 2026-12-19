@@ -398,13 +398,4 @@ mod tests {
         assert!(build_with(&request(1, &[]), &image, &f).is_err());
     }
 
-    #[test]
-    fn base64_round_trips() {
-        for text in ["", "a", "ab", "abc", "abcd", "Counter overlay!"] {
-            assert_eq!(base64(&encode(text.as_bytes())).unwrap(), text.as_bytes());
-            assert_eq!(base64(encode(text.as_bytes()).trim_end_matches('=')).unwrap(), text.as_bytes());
-        }
-        assert_eq!(png_size(&base64(&png(1920, 1080)).unwrap()), Some((1920, 1080)));
-        assert_eq!(png_size(b"\x89PNG"), None);
-    }
 }

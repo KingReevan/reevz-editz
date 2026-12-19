@@ -1,7 +1,7 @@
 // Run with `npm run test:ui`.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { clockText, fadeFactor, filled, parseClock, placeAt, showings, timerText, type Graphic, type Timer } from './graphic.ts';
+import { clockText, filled, parseClock, placeAt, showings, timerText, type Graphic, type Timer } from './graphic.ts';
 
 const timer = (mode: Timer['mode'], from: number, format: Timer['format'] = 'm:ss'): Timer => ({ mode, from, format });
 
@@ -50,16 +50,6 @@ test('a graphic shows one stretch for each change of its timer', () => {
   assert.deepEqual(showings(still, 0, 500, 30), [{ text: null, from: 0, to: 500 }]);
   assert.equal(filled(svg, '0:03'), '<svg viewBox="0 0 10 10"><text>0:03</text></svg>');
   assert.equal(filled('<text>{timer} & {timer}</text>', '<1>'), '<text>&lt;1&gt; & &lt;1&gt;</text>');
-});
-
-test('fades follow FFmpeg: in from nothing on the first frame, out towards nothing at the end', () => {
-  // A 30-frame clip fading in over 10 frames and out over 5.
-  assert.equal(fadeFactor(30, 10, 5, 0), 0);
-  assert.equal(fadeFactor(30, 10, 5, 5), 0.5);
-  assert.equal(fadeFactor(30, 10, 5, 10), 1);
-  assert.equal(fadeFactor(30, 10, 5, 25), 1);
-  assert.equal(fadeFactor(30, 10, 5, 29), 0.2);
-  assert.equal(fadeFactor(30, 0, 0, 0), 1);
 });
 
 test('a picture goes into a corner of the frame at the size asked for', () => {

@@ -8,6 +8,7 @@ import { videoFrame } from '$lib/core/media';
 import type { ToolImage } from '$lib/agent/types';
 import { textAt, type Graphic } from '../graphic';
 import { drawGraphic } from '../graphicDraw';
+import { loadTextFonts, textPicture } from '../textArt';
 import { layersAt, type EditView, type FileInfo } from './read';
 
 /** FFmpeg runs at once while fetching frames. */
@@ -41,6 +42,14 @@ function remembered(key: string, make: () => Promise<ImageBitmap>): Promise<Imag
   made.catch(() => cache.delete(key));
   while (cache.size > CACHE_SIZE) cache.delete(cache.keys().next().value!);
   return made;
+}
+
+/** A picture from its (data) URL, ready to draw. */
+async function pictureOf(url: string): Promise<HTMLImageElement> {
+  const img = new Image();
+  img.src = url;
+  await img.decode();
+  return img;
 }
 
 /** Graphic `g` at `seconds` into it (a timer counts), `w`×`h` pixels. */
@@ -141,7 +150,20 @@ export async function editFrame(
   ctx.fillStyle = '#000';
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   for (const layer of layersAt(v, f)) {
-    const file = fileOf(layer.file.id);
+    const cx = canvas.width / 2 + layer.look.x * canvas.width;
+    const cy = canvas.height / 2 + layer.look.y * canvas.height;
+    ctx.globalAlpha = Math.max(0, Math.min(1, layer.look.opacity * layer.fade));
+    const t = layer.clip.text;
+    if (t) {
+      // As the viewer shows it: at its own size, then scaled and moved by its look.
+      await loadTextFonts([t]);
+      const drawn = textPicture(t, W, H);
+      const w = drawn.width * layer.look.scale * k;
+      const h = drawn.height * layer.look.scale * k;
+      ctx.drawImage(await pictureOf(drawn.url), cx - w / 2, cy - h / 2, w, h);
+      continue;
+    }
+    const file = layer.file && fileOf(layer.file.id);
     if (!file) continue;
     // As the viewer places it: fitted inside the frame, then scaled and moved by its look.
     const g = layer.clip.graphic;
@@ -150,10 +172,7 @@ export async function editFrame(
     const fit = Math.min(W / sw, H / sh) * layer.look.scale;
     const w = sw * fit * k;
     const h = sh * fit * k;
-    const cx = canvas.width / 2 + layer.look.x * canvas.width;
-    const cy = canvas.height / 2 + layer.look.y * canvas.height;
     const image = g ? await graphicFrame(g, layer.seconds, w, h, v.format.fps) : await frameOf(file, layer.seconds, w);
-    ctx.globalAlpha = Math.max(0, Math.min(1, layer.look.opacity * layer.fade));
     ctx.drawImage(image, cx - w / 2, cy - h / 2, w, h);
   }
   ctx.globalAlpha = 1;

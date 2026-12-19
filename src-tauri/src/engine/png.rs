@@ -1,4 +1,5 @@
-//! PNG pictures sent from the UI, as base64 (the counter overlay, the edit's graphics).
+//! PNG pictures the UI draws and sends in base64 (the counter overlay, text over a video, the
+//! edit's graphics).
 
 /// Width and height from a PNG's header, if it is one.
 pub fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -48,4 +49,30 @@ pub fn encode(bytes: &[u8]) -> String {
         out.push_str(&"=".repeat(3 - chunk.len()));
     }
     out
+}
+
+/// A valid PNG header of this size (enough for `png_size`), in base64. For tests.
+#[cfg(test)]
+pub fn png_header(w: u32, h: u32) -> String {
+    let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    bytes.extend(w.to_be_bytes());
+    bytes.extend(h.to_be_bytes());
+    bytes.extend([8, 6, 0, 0, 0]);
+    encode(&bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_round_trips() {
+        for text in ["", "a", "ab", "abc", "abcd", "any carnal pleasure."] {
+            assert_eq!(base64(&encode(text.as_bytes())).unwrap(), text.as_bytes());
+            assert_eq!(base64(encode(text.as_bytes()).trim_end_matches('=')).unwrap(), text.as_bytes());
+        }
+        assert_eq!(png_size(&base64(&png_header(1920, 1080)).unwrap()), Some((1920, 1080)));
+        assert_eq!(png_size(b"\x89PNG"), None);
+        assert!(base64("not base64!").is_none());
+    }
 }

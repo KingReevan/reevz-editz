@@ -23,6 +23,7 @@ import { startExport } from '../api';
 import { MAX_TIMER, placeAt, SPOTS, TIMER_FIELD, TIMER_FORMATS, type Graphic, type Spot, type Timer, type TimerFormat } from '../graphic';
 import { cleanSvg, MAX_SVG } from '../graphicDraw';
 import type { EditVideoState, Media } from '../state.svelte';
+import { firstLine, withStyle } from '../text';
 import * as tl from '../timeline';
 import type { Clip, Look, Track } from '../timeline';
 import { boxFor, cellSize, editFrame, frameOf, graphicFrame, inTurn, onFrame, sheet, spread, type Cell, type Sheet } from './look';
@@ -173,16 +174,21 @@ export function editVideoTools(s: EditVideoState): AgentTool[] {
   };
   const transcripts = new Map<string, SpokenWord[]>();
 
-  /** Look `base` changed as `i` says, for a picture of shape `w`×`h`. */
-  const lookFrom = (i: SpotInput, w: number, h: number, base: Look): Look => {
+  /**
+   * Look `base` changed as `i` says, for a picture of shape `w`×`h`. `own`: at scale 1 it shows at
+   * its own size (a text), not fitted in the frame.
+   */
+  const lookFrom = (i: SpotInput, w: number, h: number, base: Look, own = false): Look => {
     const { width: W, height: H } = s.format;
+    const fit = Math.min(W / w, H / h);
+    // A text's scale counts from its own size: worked out as a fitted picture's, then turned back.
+    const k = own ? fit : 1;
     let { x, y, scale, opacity } = { ...base, ...Object.fromEntries((['x', 'y', 'scale', 'opacity'] as const).filter((k) => i[k] !== undefined).map((k) => [k, i[k]])) };
     if (i.spot || i.width || i.height) {
       // The size asked for, or else the size it is now.
-      const fit = Math.min(W / w, H / h);
-      const sizing = i.width || i.height ? { width: i.width, height: i.height } : { width: (scale * fit * w) / W };
+      const sizing = i.width || i.height ? { width: i.width, height: i.height } : { width: ((scale / k) * fit * w) / W };
       const placed = placeAt(W, H, w, h, { spot: i.spot ?? 'center', margin: i.margin, ...sizing });
-      scale = placed.scale;
+      scale = placed.scale * k;
       if (i.spot) ({ x, y } = placed);
     }
     return { x, y, scale, opacity };
@@ -338,7 +344,12 @@ export function editVideoTools(s: EditVideoState): AgentTool[] {
       const list = frames.map((f, n) => {
         const layers = layersAt(v, f);
         const what = layers.length
-          ? layers.map((l) => `clip ${l.clip.id} (${l.clip.track}, "${l.file.name}"${l.file.kind === 'video' ? ` at ${num(l.seconds)} s` : ''})`).join(' under ')
+          ? layers
+              .map((l) => {
+                const what = l.file ? `"${l.file.name}"${l.file.kind === 'video' ? ` at ${num(l.seconds)} s` : ''}` : `text "${firstLine(l.clip.text!)}"`;
+                return `clip ${l.clip.id} (${l.clip.track}, ${what})`;
+              })
+              .join(' under ')
           : 'nothing (black)';
         return `${n + 1}: ${num(f / fps())} s shows ${what}`;
       });
@@ -792,9 +803,14 @@ export function editVideoTools(s: EditVideoState): AgentTool[] {
       for (const c of pictures) {
         const [w, h] = s.sizeOf(c);
         clips = tl.restyle(clips, [c.id], {
-          look: placing ? lookFrom(i, w, h, tl.lookOf(c)) : undefined,
+          look: placing ? lookFrom(i, w, h, tl.lookOf(c), !!c.text) : undefined,
           fadeIn: i.fade_in !== undefined ? frameAt(i.fade_in, fps()) : undefined,
           fadeOut: i.fade_out !== undefined ? frameAt(i.fade_out, fps()) : undefined,
+          // A text's fades are part of its style, in seconds (as long as its Inspector allows).
+          text:
+            c.text && fading
+              ? withStyle(c.text, { ...(i.fade_in !== undefined ? { fadeIn: i.fade_in } : {}), ...(i.fade_out !== undefined ? { fadeOut: i.fade_out } : {}) })
+              : undefined,
         });
       }
       if (i.volume !== undefined) clips = tl.restyle(clips, sounds.map((c) => c.id), { volume: i.volume });
@@ -802,7 +818,7 @@ export function editVideoTools(s: EditVideoState): AgentTool[] {
       const after = pictures
         .map((c) => {
           const now = clipOf(c.id)!;
-          const [fadeIn, fadeOut] = tl.fadesOf(now);
+          const [fadeIn, fadeOut] = tl.fadesOf(now, fps());
           return `clip ${c.id}: ${lookText(tl.lookOf(now))}${fadeIn || fadeOut ? `; fades in ${num(fadeIn / fps())} s, out ${num(fadeOut / fps())} s` : ''}`;
         })
         .concat(sounds.map((c) => `clip ${c.id}: volume ${num(tl.volumeOf(clipOf(c.id)!))}`));

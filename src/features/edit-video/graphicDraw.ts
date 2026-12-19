@@ -259,18 +259,9 @@ export function withColour(svg: string, from: string, to: string): string {
   return new XMLSerializer().serializeToString(doc);
 }
 
-// Ready-made graphics, for adding one by hand
+// A ready-made graphic, for adding one by hand
 
 const FONT = "'Segoe UI', sans-serif";
-
-export function titleGraphic(): Graphic {
-  const svg =
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 170">' +
-    '<rect x="0" y="0" width="900" height="170" rx="28" fill="#101522" fill-opacity="0.78"/>' +
-    `<text x="450" y="112" text-anchor="middle" font-family="${FONT}" font-weight="700" font-size="78" fill="#ffffff">Your title here</text>` +
-    '</svg>';
-  return { name: 'Title', svg, width: 900, height: 170 };
-}
 
 export function timerGraphic(): Graphic {
   const svg =
