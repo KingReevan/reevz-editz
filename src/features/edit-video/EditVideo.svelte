@@ -1,22 +1,29 @@
 <script lang="ts">
-  // Edit video: the screen. Layout, importing files and keyboard shortcuts; the rules live in
-  // state.svelte.ts and timeline.ts.
+  // Edit video: the screen for one project. Layout, importing files and keyboard shortcuts; the
+  // rules live in state.svelte.ts and timeline.ts. The project opens as it was left (its edit,
+  // its view, its chat with the assistant) and saves itself as it changes (autosave.svelte.ts).
+  import { onDestroy, untrack } from 'svelte';
   import AssistantPanel from '$lib/agent/AssistantPanel.svelte';
   import { AssistantSession } from '$lib/agent/session.svelte';
-  import { AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, fileGroup, onFileDrop, pickFiles, type Point } from '$lib/core/files';
+  import { errorMessage } from '$lib/core/errors';
+  import { AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, fileGroup, onFileDrop, pickFile, pickFiles, type Point } from '$lib/core/files';
+  import type { ProjectData } from '$lib/projects/api';
+  import { projects } from '$lib/projects/projects.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import { openSettings } from '../../settings/open';
-  import type { FeatureProps } from '../types';
   import ExportPanel from './ExportPanel.svelte';
   import InspectorPanel from './InspectorPanel.svelte';
   import MediaPanel from './MediaPanel.svelte';
   import Timeline from './Timeline.svelte';
   import Viewer from './Viewer.svelte';
-  import { EditVideoState } from './state.svelte';
+  import { Autosave } from './autosave.svelte';
+  import { chatText, editText, readChat, readEdit, readView, statsOf, viewText } from './project';
+  import { EditVideoState, type Media } from './state.svelte';
   import { SYSTEM_PROMPT, contextText } from './assistant/prompt';
-  import { editVideoTools, viewOf } from './assistant/tools';
+  import { editFrame } from './assistant/look';
+  import { editVideoTools, fileOf, viewOf } from './assistant/tools';
 
-  let { active }: FeatureProps = $props();
+  let { active, project }: { active: boolean; project: ProjectData } = $props();
 
   const s = new EditVideoState();
 
@@ -37,8 +44,130 @@
       };
     },
   });
+  /** What the side column shows: the editing panels, or the assistant. */
+  let side = $state<'edit' | 'assistant'>('edit');
+
+  // The project. Opened once, from what was saved (`project` stays as it was opened).
+  const id = untrack(() => project.id);
+  const autosave = new Autosave(
+    id,
+    {
+      edit: () => editText(s.saved()),
+      view: () => viewText({ ...s.savedView(), side }),
+      chat: () => chatText(assistant.saved()),
+      stats: () => statsOf(s, s.duration),
+      thumbnail,
+    },
+    (p) => projects.upsert(p),
+  );
+  const name = $derived(projects.summary(id)?.name ?? project.name);
+  /** Until the project has opened; then whether it couldn't be read. */
+  let opening = $state(true);
+  let broken = $state<string | null>(null);
+
+  onDestroy(
+    projects.attach({
+      flush: () => autosave.flush(),
+      busy: () =>
+        s.exporting ? 'an export is running. Wait for it to finish, or cancel it, first.' : assistant.running ? 'the assistant is working. Stop it first.' : null,
+      discard: () => autosave.stop(),
+    }),
+  );
+  onDestroy(() => void autosave.flush().finally(() => autosave.stop()));
+
+  void openProject();
+
+  async function openProject() {
+    const p = untrack(() => project);
+    try {
+      const edit = readEdit(p.edit);
+      const view = readView(p.view);
+      const chat = readChat(p.chat);
+      await s.open(edit, view);
+      if (view) side = view.side;
+      if (chat) assistant.restore(chat);
+      autosave.baseline(p.thumbnailAt > 0 || !s.clips.length);
+      const files = projects.takePending();
+      if (files.length) await s.import(files);
+    } catch (e) {
+      broken = errorMessage(e);
+    }
+    opening = false;
+  }
+
+  // Every change is saved: the edit, the chat (each message, and the end of each piece of work),
+  // and where the editor is (the playhead once playback stops, the zoom, the tools, the panel).
+  $effect(() => {
+    if (opening || broken) return;
+    void [s.clips, s.media, s.tracks, s.markIn, s.markOut, s.format];
+    untrack(() => autosave.touch('edit'));
+  });
+  $effect(() => {
+    if (opening || broken) return;
+    void [assistant.items.length, assistant.running];
+    untrack(() => autosave.touch('chat'));
+  });
+  $effect(() => {
+    if (opening || broken) return;
+    void [s.playing || s.playhead, s.fitted, s.fitted || s.zoom, s.fitted || s.scroll, s.tool, s.snapping, side];
+    untrack(() => autosave.touch('view'));
+  });
+
+  /**
+   * A picture of the edit for the projects grid: the frame at the playhead (where the person left
+   * off), or a third of the way in when that frame is black (a fade, a gap).
+   */
+  async function thumbnail(): Promise<Blob | null> {
+    if (!s.clips.length) return null;
+    const { width, height } = s.format;
+    const w = width >= height ? 480 : Math.round((480 * width) / height);
+    const files = new Map(s.media.filter((m) => !m.missing).map((m) => [m.id, fileOf(m)]));
+    const v = viewOf(s);
+    const at = s.playheadFrame < s.frames ? s.playheadFrame : 0;
+    let canvas = await editFrame(v, at, w, (n) => files.get(n));
+    const third = Math.floor(s.frames / 3);
+    if (isDark(canvas) && third !== at) canvas = await editFrame(v, third, w, (n) => files.get(n));
+    return new Promise((done) => canvas.toBlob(done, 'image/jpeg', 0.85));
+  }
+
+  function isDark(canvas: HTMLCanvasElement) {
+    const probe = document.createElement('canvas');
+    probe.width = 16;
+    probe.height = 9;
+    const ctx = probe.getContext('2d', { willReadFrequently: true })!;
+    ctx.drawImage(canvas, 0, 0, 16, 9);
+    const d = ctx.getImageData(0, 0, 16, 9).data;
+    let sum = 0;
+    for (let i = 0; i < d.length; i += 4) sum += 0.3 * d[i] + 0.59 * d[i + 1] + 0.11 * d[i + 2];
+    return sum / (d.length / 4) < 12;
+  }
+
+  async function rename(input: HTMLInputElement) {
+    const next = input.value.trim();
+    if (!next || next === name) {
+      input.value = name;
+      return;
+    }
+    const problem = await projects.rename(id, next);
+    if (problem) {
+      input.value = name;
+      s.tell(problem, 'error');
+    }
+  }
+
+  /** Asks where missing file `m` is now, and uses it (and finds others moved with it). */
+  async function find(m: Media) {
+    const extensions = { video: VIDEO_EXTENSIONS, image: IMAGE_EXTENSIONS, audio: AUDIO_EXTENSIONS }[m.info.kind];
+    const kind = { video: 'Video', image: 'Picture', audio: 'Sound' }[m.info.kind];
+    const path = await pickFile(`Where is ${m.info.name} now?`, [
+      { name: kind, extensions },
+      { name: 'All files', extensions: ['*'] },
+    ]);
+    if (path) await s.relink(m.id, path);
+  }
+
   // Lets automated UI checks drive this screen, and the assistant's tools, in development builds.
-  if (import.meta.env.DEV) (window as any).__reevz = { ...(window as any).__reevz, editVideo: s, assistant, assistantTools: editVideoTools(s) };
+  if (import.meta.env.DEV) (window as any).__reevz = { ...(window as any).__reevz, editVideo: s, assistant, assistantTools: editVideoTools(s), autosave, projects };
   const SUGGESTIONS = [
     'Cut the long pauses',
     'Remove the ums and ahs',
@@ -46,9 +175,6 @@
     'Add a big 10-second countdown in the corner',
     'Make a 30-second version with the best moments',
   ];
-  /** What the side column shows: the editing panels, or the assistant. */
-  let side = $state<'edit' | 'assistant'>('edit');
-
   let viewer = $state<ReturnType<typeof Viewer>>();
   let timeline = $state<ReturnType<typeof Timeline>>();
   /** Files being dragged over the window: onto a track of the timeline, or anywhere else. */
@@ -193,8 +319,49 @@
 
 <div class="ev">
   <header class="head">
-    <h1>Edit video</h1>
-    <p>Cut, layer and mix videos, pictures and songs on tracks, then export one MP4.</p>
+    <div class="title">
+      <button class="btn btn-ghost btn-sm back" onclick={() => projects.show('home')} title="All your projects">
+        <Icon name="back" size={15} /> Projects
+      </button>
+      <span class="slash" aria-hidden="true">/</span>
+      <input
+        class="name"
+        value={name}
+        aria-label="Project name"
+        title="Rename the project"
+        spellcheck="false"
+        maxlength="120"
+        onchange={(e) => rename(e.currentTarget)}
+        onkeydown={(e) => {
+          if (e.key === 'Enter') e.currentTarget.blur();
+          if (e.key === 'Escape') {
+            e.currentTarget.value = name;
+            e.currentTarget.blur();
+          }
+        }}
+      />
+      {#if autosave.state === 'failed'}
+        <button class="save failed" onclick={() => autosave.flush()} title={autosave.problem ?? ''}>
+          <Icon name="alert" size={14} /> Couldn't save. Try again
+        </button>
+      {:else}
+        <span class="save" role="status" title="Everything is saved as you work">
+          {#if autosave.state === 'saving'}<span class="dot"></span> Saving…{:else}<Icon name="check" size={14} /> Saved{/if}
+        </span>
+      {/if}
+    </div>
+    {#if s.missing.length}
+      {@const n = s.missing.length}
+      <div class="missing" role="status">
+        <Icon name="alert" size={15} />
+        <span>
+          {n === 1 ? `${s.missing[0].info.name} isn't` : `${n} files aren't`} where {n === 1 ? 'it was' : 'they were'}{n > 1
+            ? ` (${s.missing.map((m) => m.info.name).join(', ')})`
+            : ''}. {n === 1 ? 'Its' : 'Their'} clips show black and are silent until you find {n === 1 ? 'it' : 'them'}.
+        </span>
+        <button class="btn btn-sm" onclick={() => find(s.missing[0])}>Find {s.missing[0].info.name}…</button>
+      </div>
+    {/if}
   </header>
 
   {#if s.notice}
@@ -221,7 +388,7 @@
     </div>
     <!-- Both stay mounted while hidden, so an export or a request keeps going. -->
     <div class="pane edit" hidden={side !== 'edit'}>
-      <MediaPanel {s} onimport={pick} />
+      <MediaPanel {s} onimport={pick} onfind={find} />
       <InspectorPanel {s} />
       <ExportPanel {s} onBeforeExport={() => viewer?.stop()} />
     </div>
@@ -233,6 +400,20 @@
   <div class="timeline-area">
     <Timeline bind:this={timeline} {s} onseek={(t) => viewer?.seek(t)} />
   </div>
+
+  {#if opening || broken}
+    <div class="opening" role={broken ? 'alert' : 'status'}>
+      {#if broken}
+        <Icon name="alert" size={26} />
+        <strong>{name} couldn't be opened</strong>
+        <span>{broken}</span>
+        <button class="btn" onclick={() => projects.show('home')}><Icon name="back" size={15} /> Back to projects</button>
+      {:else}
+        <span class="spinner"></span>
+        <strong>Opening {name}…</strong>
+      {/if}
+    </div>
+  {/if}
 
   {#if dropping}
     <div class="drop {dropping}">
@@ -267,17 +448,139 @@
 
   .head {
     grid-area: head;
+    display: grid;
+    gap: 10px;
+    min-width: 0;
   }
-  h1 {
-    font-size: 24px;
-    font-weight: 800;
+  .title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .back {
+    flex: none;
+    margin-left: -8px;
+    color: var(--muted);
+  }
+  .slash {
+    color: var(--faint);
+    font-size: 18px;
+  }
+  .name {
+    field-sizing: content;
+    min-width: 4ch;
+    max-width: 100%;
+    padding: 2px 8px;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--ink);
+    font: 800 22px/1.25 var(--font);
     letter-spacing: -0.02em;
-    line-height: 1.15;
+    text-overflow: ellipsis;
   }
-  .head p {
-    margin-top: 3px;
+  .name:hover {
+    border-color: var(--line);
+  }
+  .name:focus {
+    border-color: var(--accent-line);
+    background: var(--panel);
+    outline: none;
+  }
+  .save {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    margin-left: 4px;
+    color: var(--faint);
+    font-size: 12.5px;
+    white-space: nowrap;
+  }
+  .save .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    animation: pulse 1.2s ease-in-out infinite;
+  }
+  .save.failed {
+    padding: 3px 8px;
+    border: 1px solid var(--danger);
+    border-radius: 8px;
+    background: var(--danger-soft);
+    color: var(--danger);
+    font: inherit;
+    font-size: 12.5px;
+    cursor: pointer;
+  }
+  .missing {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 8px 8px 12px;
+    border: 1px solid var(--warn);
+    border-radius: 11px;
+    background: var(--warn-soft);
+    font-size: 13.5px;
+  }
+  .missing > :global(.icon) {
+    flex: none;
+    color: var(--warn);
+  }
+  .missing span {
+    flex: 1;
+    min-width: 0;
+  }
+  .missing .btn {
+    flex: none;
+    max-width: 260px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .opening {
+    position: absolute;
+    inset: 0;
+    z-index: 20;
+    display: grid;
+    place-content: center;
+    justify-items: center;
+    gap: 10px;
+    padding: 24px;
+    background: rgb(13 12 18 / 0.82);
+    backdrop-filter: blur(3px);
+    color: var(--ink);
+    text-align: center;
+  }
+  .opening > :global(.icon) {
+    color: var(--danger);
+  }
+  .opening strong {
+    font-size: 18px;
+  }
+  .opening span:not(.spinner) {
+    max-width: 60ch;
     color: var(--muted);
     font-size: 14px;
+  }
+  .opening .btn {
+    margin-top: 6px;
+  }
+  .spinner {
+    width: 26px;
+    height: 26px;
+    border: 3px solid var(--line-strong);
+    border-top-color: var(--accent);
+    border-radius: 50%;
+    animation: spin 0.8s linear infinite;
+  }
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
+    }
   }
 
   .toast {

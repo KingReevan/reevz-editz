@@ -2,6 +2,10 @@
 // words, the steps it takes (with the frames it looked at), its questions and plans, and a line
 // at the end of each piece of work with Undo. Runs on one of two engines, which send the same
 // events: Claude Code on the person's plan (claudeCode.ts), or the Claude API (loop.ts).
+//
+// A project keeps its chat (`saved`, `restore`): what the panel showed, and Claude's side of the
+// conversation, so reopening it carries on where it was.
+import type { BetaMessageParam } from '@anthropic-ai/sdk/resources/beta/messages/messages';
 import { builtinTools } from './builtins';
 import { ClaudeCodeAgent, claudeCodeStatus, type ClaudeCodeStatus } from './claudeCode';
 import type { Usage } from './history';
@@ -19,6 +23,21 @@ export type Item =
   | { kind: 'ask'; id: string; question: Question; answer: string | null; open: boolean }
   | { kind: 'notice'; id: string; tone: 'info' | 'error'; text: string }
   | { kind: 'done'; id: string; changed: boolean; stopped: boolean; usage: Usage; plan?: string; undo: Undo | null };
+
+/**
+ * A chat as a project saves it. The panel's items leave out the pictures of frames Claude looked
+ * at (they are big) and Undo (the edit's history isn't saved).
+ */
+export interface SavedChat {
+  readonly engine: Engine;
+  readonly items: Item[];
+  /** Claude Code's conversation, carried on with `--resume`. */
+  readonly session?: string | null;
+  /** The Claude API's conversation, as sent. */
+  readonly messages?: BetaMessageParam[];
+}
+
+const KINDS = new Set<Item['kind']>(['user', 'text', 'update', 'step', 'ask', 'notice', 'done']);
 
 /** Takes back one piece of the assistant's work, while it is still the last change. */
 export interface Undo {
@@ -168,6 +187,31 @@ export class AssistantSession {
     this.#agent.stop();
   }
 
+  /** The chat as a project saves it. */
+  saved(): SavedChat {
+    const items = this.items.map(keepable);
+    const a = this.#agent;
+    if (a instanceof ClaudeCodeAgent) return { engine: this.#engine, items, session: a.session };
+    return { engine: this.#engine, items, messages: a.messages };
+  }
+
+  /**
+   * Shows a saved chat again. Claude carries on its conversation, unless the engine chosen in
+   * Settings has changed since: then the next message starts a new one, and says so.
+   */
+  restore(chat: SavedChat) {
+    if (this.running) return;
+    // Their own ids, apart from any the engines hand out from now on.
+    this.items = chat.items.filter((x) => x && KINDS.has(x.kind)).map((x, i) => ({ ...keepable(x), id: `saved${i}:${x.id}` }));
+    if (chat.engine !== assistantSettings.engine) {
+      this.#engine = chat.engine;
+      return;
+    }
+    this.#agent = this.#makeAgent();
+    if (this.#agent instanceof ClaudeCodeAgent) this.#agent.resume(chat.session ?? null);
+    else this.#agent.messages.push(...(chat.messages ?? []));
+  }
+
   /** Starts over: a new conversation, with nothing of this one sent again. */
   clear() {
     if (this.running) return;
@@ -233,6 +277,20 @@ export class AssistantSession {
         this.items.push({ kind: 'done', id: nextId('d'), changed: this.#undo !== null, stopped: e.stopped, usage: e.usage, plan: e.plan, undo: this.#undo });
         return;
     }
+  }
+}
+
+/** Item `x` as it can be saved and shown again later: without frames, Undo, or work still going on. */
+function keepable(x: Item): Item {
+  switch (x.kind) {
+    case 'step':
+      return { ...x, images: undefined, progress: undefined, status: x.status === 'running' ? 'stopped' : x.status };
+    case 'ask':
+      return { ...x, open: false, answer: x.answer ?? 'Not answered' };
+    case 'done':
+      return { ...x, undo: null };
+    default:
+      return { ...x };
   }
 }
 

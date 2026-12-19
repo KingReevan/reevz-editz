@@ -20,6 +20,8 @@ export interface FileInfo {
   hasAudio: boolean;
   /** A graphic the edit draws, not a file. */
   graphic?: Graphic;
+  /** Not found where the project last had it: its clips are black and silent. */
+  missing?: boolean;
 }
 
 export interface TrackSwitches {
@@ -130,6 +132,11 @@ export function lookText(look: Look): string {
 }
 
 export function fileLine(f: FileInfo): string {
+  const line = fileKind(f);
+  return f.missing ? `${line} (MISSING: not found on the computer; its clips show black and are silent until the user finds it, with Find in Media)` : line;
+}
+
+function fileKind(f: FileInfo): string {
   if (f.graphic) {
     const t = f.graphic.timer;
     return `media ${f.id}: graphic "${f.name}" (drawn by you, ${num(f.width)}×${num(f.height)})${t ? `, a timer counting ${t.mode} from ${num(t.from)} s` : ''}`;

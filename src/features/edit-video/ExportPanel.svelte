@@ -42,6 +42,7 @@
     // Cancel works while the graphics are drawn too.
     let cancelled = false;
     job = { cancel: () => (cancelled = true) };
+    s.exporting = true;
     try {
       const request = await s.exportRequest(outputPath, (done) => {
         stage = 'Drawing the graphics';
@@ -60,6 +61,7 @@
       message = cancelled || isCancelled(e) ? { text: 'Export cancelled.', tone: 'info' } : { text: errorMessage(e), tone: 'error' };
     } finally {
       job = null;
+      s.exporting = false;
     }
   }
 

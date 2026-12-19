@@ -1,15 +1,33 @@
 <script lang="ts">
+  import { getCurrentWindow } from '@tauri-apps/api/window';
   import { features } from '$features/registry';
   import { engine, refreshEngine } from '$lib/core/engine.svelte';
+  import { projects } from '$lib/projects/projects.svelte';
   import Icon from '$lib/ui/Icon.svelte';
+  import ProjectsPage from './projects/ProjectsPage.svelte';
   import Settings from './settings/Settings.svelte';
   import { onOpenSettings } from './settings/open';
 
-  /** The open tool's id, or SETTINGS. */
+  /** What shows: PROJECTS (the grid, where the app opens), a tool's id, or SETTINGS. */
+  const PROJECTS = 'projects';
   const SETTINGS = 'settings';
-  let activeId = $state(features[0]?.id ?? SETTINGS);
+  /** The tool that edits the open project; the sidebar lists it under Projects, as that project. */
+  const EDITOR = 'edit-video';
+  const tools = features.filter((f) => f.id !== EDITOR);
+  const editor = features.find((f) => f.id === EDITOR);
+  let activeId = $state(PROJECTS);
   refreshEngine();
   $effect(() => onOpenSettings(() => (activeId = SETTINGS)));
+  projects.show = (screen) => (activeId = screen === 'home' ? PROJECTS : EDITOR);
+  const openName = $derived(projects.open ? (projects.summary(projects.open.id)?.name ?? projects.open.name) : '');
+
+  // Closing the window saves the open project first (a few seconds at most).
+  $effect(() => {
+    const done = getCurrentWindow().onCloseRequested(async () => {
+      await Promise.race([projects.flush(), new Promise((wait) => setTimeout(wait, 4000))]);
+    });
+    return () => void done.then((stop) => stop());
+  });
 
   // The sidebar can fold down to its icons; it stays the way it was left.
   const SIDEBAR_KEY = 'reevz.sidebar';
@@ -62,9 +80,34 @@
       </button>
     </div>
 
+    <nav aria-label="Projects">
+      <button
+        class="nav-item"
+        class:active={activeId === PROJECTS}
+        aria-current={activeId === PROJECTS ? 'page' : undefined}
+        title={tip('Projects', 'All your projects, the last edited first')}
+        onclick={() => (activeId = PROJECTS)}
+      >
+        <Icon name="grid" size={18} />
+        <span>Projects</span>
+      </button>
+      {#if projects.open && editor}
+        <button
+          class="nav-item sub"
+          class:active={activeId === EDITOR}
+          aria-current={activeId === EDITOR ? 'page' : undefined}
+          title={tip(openName, `${editor.title}: the open project`)}
+          onclick={() => (activeId = EDITOR)}
+        >
+          <Icon name={editor.icon} size={16} />
+          <span>{openName}</span>
+        </button>
+      {/if}
+    </nav>
+
     <nav aria-label="Tools">
-      <p class="nav-label">Tools</p>
-      {#each features as f (f.id)}
+      <p class="nav-label">Quick tools</p>
+      {#each tools as f (f.id)}
         <button
           class="nav-item"
           class:active={f.id === activeId}
@@ -112,6 +155,9 @@
         <button class="btn btn-sm" onclick={refreshEngine}>Check again</button>
       </div>
     {/if}
+    <div class="feature" hidden={activeId !== PROJECTS}>
+      <ProjectsPage active={activeId === PROJECTS} />
+    </div>
     {#each features as f (f.id)}
       <div class="feature" hidden={f.id !== activeId}>
         <f.component active={f.id === activeId} />
@@ -238,6 +284,26 @@
   .nav-item.active :global(.icon) {
     color: var(--accent);
   }
+  .nav-item span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  /* The open project, under Projects. */
+  .nav-item.sub {
+    padding-left: 22px;
+    font-size: 13.5px;
+  }
+  nav .nav-item + .nav-item.sub {
+    margin-top: 2px;
+  }
+  nav .nav-item + .nav-item.sub::before {
+    left: 15px;
+    right: auto;
+    top: 2px;
+    bottom: 2px;
+    width: 1px;
+    height: auto;
+  }
   /* A thin line between each tool and the next, in the middle of the space between them. */
   nav .nav-item + .nav-item {
     margin-top: 6px;
@@ -271,6 +337,9 @@
   .collapsed .nav-item {
     justify-content: center;
     padding: 9px 0;
+  }
+  .collapsed nav .nav-item + .nav-item.sub::before {
+    display: none;
   }
   .collapsed nav .nav-item + .nav-item::before {
     left: 8px;

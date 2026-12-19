@@ -1,13 +1,13 @@
 import type { Feature } from '../types';
-import EditVideo from './EditVideo.svelte';
+import EditVideoScreen from './EditVideoScreen.svelte';
 import { shortcuts } from './shortcuts';
 
 const feature: Feature = {
   id: 'edit-video',
   title: 'Edit video',
-  summary: 'Cut out parts of a video on a timeline',
+  summary: 'Cut, layer and mix videos, pictures and songs on tracks',
   icon: 'scissors',
-  component: EditVideo,
+  component: EditVideoScreen,
   shortcuts,
 };
 

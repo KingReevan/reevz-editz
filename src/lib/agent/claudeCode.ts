@@ -62,6 +62,8 @@ export class ClaudeCodeAgent {
   #o: ClaudeCodeOptions;
   /** Claude Code's conversation, carried on from message to message. */
   #session: string | null = null;
+  /** The next message carries `#session` on as a new conversation (see `resume`). */
+  #fork = false;
   #controller: AbortController | null = null;
   #job: string | null = null;
   /** The message being worked on, for the tool calls that come in meanwhile. */
@@ -73,6 +75,20 @@ export class ClaudeCodeAgent {
 
   get running() {
     return this.#controller !== null;
+  }
+
+  /** Claude Code's conversation so far, to carry it on later (a saved project keeps it). */
+  get session() {
+    return this.#session;
+  }
+
+  /**
+   * Carries on conversation `id`, as a saved project left it. The next message forks it into a
+   * conversation of this chat's own, so a copy of the project and the original never share one.
+   */
+  resume(id: string | null) {
+    this.#session = id;
+    this.#fork = id !== null;
   }
 
   stop() {
@@ -109,23 +125,34 @@ export class ClaudeCodeAgent {
     emit({ type: 'waiting' });
     try {
       await this.#serveTools();
-      const job = crypto.randomUUID();
-      this.#job = job;
-      const onLine = new Channel<string>();
-      onLine.onmessage = (line) => {
-        for (const e of readLine(state, line)) emit(e);
+      const prompt = `${o.context()}\n\n${text}`;
+      /** Claude Code no longer has the conversation asked for (its files were cleared). */
+      let lost = false;
+      const run = (sessionId: string | null, fork = false) => {
+        const job = crypto.randomUUID();
+        this.#job = job;
+        const onLine = new Channel<string>();
+        onLine.onmessage = (line) => {
+          const events = readLine(state, line);
+          if (sessionId && state.result && !state.result.ok && LOST.test(state.result.problem ?? '')) lost = true;
+          else for (const e of events) emit(e);
+        };
+        return invoke<RunEnd>('claude_code_run', {
+          jobId: job,
+          request: { prompt, systemPrompt: o.system + TOOL_NAMES, sessionId, fork, model: o.model() || null, effort: o.effort() },
+          onLine,
+        });
       };
-      const end = await invoke<RunEnd>('claude_code_run', {
-        jobId: job,
-        request: {
-          prompt: `${o.context()}\n\n${text}`,
-          systemPrompt: o.system + TOOL_NAMES,
-          sessionId: this.#session,
-          model: o.model() || null,
-          effort: o.effort(),
-        },
-        onLine,
-      });
+      let end = await run(this.#session, this.#fork);
+      // A saved project's chat whose conversation is gone carries on in a new one.
+      if (this.#session && !signal.aborted && (lost || (!state.result && LOST.test(end.problem ?? '')))) {
+        this.#session = null;
+        this.#fork = false;
+        state.session = null;
+        state.result = null;
+        emit({ type: 'notice', tone: 'info', text: "Claude Code no longer had this chat's earlier conversation, so it carries on in a new one without it." });
+        end = await run(null);
+      }
       if (!state.result && !signal.aborted) {
         emit({ type: 'notice', tone: 'error', text: `Claude Code stopped without finishing${end.problem ? `: ${end.problem}` : '.'}` });
       }
@@ -133,7 +160,10 @@ export class ClaudeCodeAgent {
       if (!signal.aborted) emit({ type: 'notice', tone: 'error', text: errorText(e) });
     } finally {
       // Carried on next time, even after Stop: Claude Code keeps what was said so far.
-      if (state.session) this.#session = state.session;
+      if (state.session && state.session !== this.#session) {
+        this.#session = state.session;
+        this.#fork = false;
+      }
       this.#run = null;
       this.#job = null;
       this.#controller = null;
@@ -142,6 +172,9 @@ export class ClaudeCodeAgent {
     }
   }
 }
+
+/** What Claude Code says when asked to carry on a conversation it doesn't have. */
+const LOST = /no conversation found/i;
 
 function errorText(e: unknown): string {
   if (e && typeof e === 'object' && 'message' in e) return String((e as { message: unknown }).message);

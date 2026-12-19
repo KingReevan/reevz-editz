@@ -1,7 +1,7 @@
 // Errors from Rust commands arrive as `{ kind, message }` (see src-tauri/src/error.rs).
 
 export interface AppError {
-  kind: 'user' | 'ffmpegMissing' | 'ffmpeg' | 'cancelled' | 'noCredentials' | 'io' | 'json';
+  kind: 'user' | 'ffmpegMissing' | 'ffmpeg' | 'cancelled' | 'noCredentials' | 'io' | 'json' | 'db';
   message: string;
 }
 

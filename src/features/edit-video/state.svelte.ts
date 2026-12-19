@@ -18,8 +18,12 @@
 // be selected, so nothing that works on the selection touches them, and the edits that reach
 // across tracks (splitting every track, deleting In to Out, closing a gap, putting files on the
 // timeline) pass them by: they stay exactly where they are until the track is unlocked.
+//
+// The edit belongs to a project, which saves it as it changes (see project.ts). Files stay where
+// they are on the computer: a reopened project looks for each one again, and marks those it can't
+// find as missing until the person shows where they went (`relink`).
 import { errorMessage } from '$lib/core/errors';
-import { baseName } from '$lib/core/files';
+import { baseName, dirName, joinPath } from '$lib/core/files';
 import { clamp } from '$lib/core/format';
 import { audioLoudness, mediaUrl, probeMedia, videoFilmstrip, type Filmstrip, type MediaInfo } from '$lib/core/media';
 import type { ExportRequest, Piece } from './api';
@@ -27,6 +31,7 @@ import { textAt, type Graphic } from './graphic';
 import { drawGraphic, graphicUrl } from './graphicDraw';
 import { drawGraphics } from './graphicExport';
 import { Closeups } from './closeups.svelte';
+import type { Edit, SavedMedia, View } from './project';
 import * as tl from './timeline';
 import type { Clip, Gap, Ids, Kind, Look, Track } from './timeline';
 import { soundOf, type Sound } from './zoom';
@@ -67,6 +72,8 @@ export interface Media {
   readonly graphic?: Graphic;
   /** Where a graphic goes in the frame when it's put on the timeline. */
   readonly place?: Look;
+  /** Not where the project last found it (see `relink`). Its clips show black and are silent. */
+  readonly missing?: boolean;
 }
 
 /** The finished video's frame. */
@@ -118,6 +125,8 @@ export class EditVideoState {
   media = $state.raw<Media[]>([]);
   /** Name of a file being read, while importing. */
   loading = $state<string | null>(null);
+  /** True while an export runs (set by the export panel). */
+  exporting = $state(false);
   format = $state.raw<Format>(DEFAULT_FORMAT);
   notice = $state<Notice | null>(null);
 
@@ -312,6 +321,11 @@ export class EditVideoState {
     const video = this.shownTracks.map((t) => tl.onTrack(this.clips, t));
     const audio = this.heardTracks.map((t) => tl.onTrack(this.clips, t));
     const used = [...new Set([...video, ...audio].flat().filter((c) => !c.graphic).map((c) => c.source))];
+    const missing = used.map((id) => this.mediaOf(id)!).filter((m) => m.missing);
+    if (missing.length) {
+      const names = missing.map((m) => m.info.name).join(', ');
+      throw new Error(`Find the missing ${missing.length === 1 ? 'file' : 'files'} first (${names}): press Find next to ${missing.length === 1 ? 'it' : 'each'} in Media.`);
+    }
     const fps = this.fps;
     const drawn = await drawGraphics(video.flat(), this.format.width, this.format.height, fps, onProgress);
     const piece = (c: Clip): Piece => {
@@ -550,6 +564,126 @@ export class EditVideoState {
         .then((loudness) => update({ wave: soundOf(loudness) }))
         .catch(() => {});
     }
+  }
+
+  // The project
+
+  /** The edit as its project saves it. Reading it in an effect follows every change to the edit. */
+  saved(): Edit {
+    return {
+      format: this.format,
+      media: this.media.map((m) => ({ id: m.id, info: m.info, graphic: m.graphic, place: m.place })),
+      clips: this.clips,
+      tracks: this.tracks,
+      markIn: this.markIn,
+      markOut: this.markOut,
+      nextClip: this.#nextId,
+      nextMedia: this.#nextMedia,
+    };
+  }
+
+  /** Where the editor is, as its project saves it (the side panel is the screen's). */
+  savedView(): Omit<View, 'side'> {
+    return {
+      playhead: this.playhead,
+      zoom: this.fitted ? 0 : this.zoom,
+      fitted: this.fitted,
+      scroll: this.fitted ? 0 : this.scroll,
+      tool: this.tool,
+      snapping: this.snapping,
+    };
+  }
+
+  /**
+   * Opens a saved project: its edit, looking for each file where it was (a few at a time), and
+   * the view it was left in. Files not found are marked missing. Nothing to undo afterwards.
+   */
+  async open(edit: Edit | null, view: View | null) {
+    if (edit) {
+      this.format = edit.format;
+      const media = await inTurns(edit.media, 4, (m) => this.#reopen(m));
+      this.media = media;
+      this.#nextId = edit.nextClip;
+      this.#nextMedia = edit.nextMedia;
+      this.#set({ clips: [...edit.clips], markIn: edit.markIn, markOut: edit.markOut, tracks: edit.tracks });
+      for (const m of media) if (!m.missing) this.#loadPictures(m);
+    }
+    this.#undo = [];
+    this.#redo = [];
+    this.#syncHistory();
+    if (view) {
+      this.tool = view.tool;
+      this.snapping = view.snapping;
+      this.#playheadTo(Math.round(view.playhead * this.fps));
+      this.fitted = view.fitted || !view.zoom;
+      this.#zoom = view.zoom;
+      this.scroll = view.scroll;
+    }
+  }
+
+  /** A saved file, looked for again; probing it also lets the window show it. */
+  async #reopen(m: SavedMedia): Promise<Media> {
+    const kept = { id: m.id, filmstrip: null, wave: null, still: null, place: m.place };
+    if (m.graphic) return { ...kept, info: m.info, url: graphicUrl(m.graphic, textAt(m.graphic, 0, this.fps)), graphic: m.graphic };
+    try {
+      const info = await probeMedia(m.info.path);
+      return { ...kept, info, url: mediaUrl(info.path) };
+    } catch {
+      return { ...kept, info: m.info, url: '', missing: true };
+    }
+  }
+
+  /** The files that weren't found. */
+  get missing(): Media[] {
+    return this.media.filter((m) => m.missing);
+  }
+
+  /**
+   * Uses the file at `path` for missing file `id`, then looks in the same folder for the other
+   * missing files, by name, as they have often moved together. Says how it went.
+   */
+  async relink(id: number, path: string) {
+    const m = this.mediaOf(id);
+    if (!m) return;
+    let info: MediaInfo;
+    try {
+      info = await probeMedia(path);
+    } catch (e) {
+      return this.#tell(errorMessage(e), 'error');
+    }
+    if (info.kind !== m.info.kind) {
+      const what = { video: 'a video', image: 'a picture', audio: 'a sound file' };
+      return this.#tell(`${m.info.name} was ${what[m.info.kind]}, but ${info.name} is ${what[info.kind]}. Pick ${what[m.info.kind]}.`, 'error');
+    }
+    const short = info.kind !== 'image' && info.duration + 0.05 < m.info.duration;
+    this.#found(m, info);
+
+    const dir = dirName(path);
+    let more = 0;
+    for (const other of this.missing) {
+      try {
+        const found = await probeMedia(joinPath(dir, baseName(other.info.path)));
+        if (found.kind !== other.info.kind) continue;
+        this.#found(other, found);
+        more++;
+      } catch {
+        // Not there either.
+      }
+    }
+    const left = this.missing.length;
+    const parts = [
+      short ? `${info.name} is shorter than the file it replaces, so clips near its end may run past it.` : `Found ${m.info.name}.`,
+      more ? `${more} more ${more === 1 ? 'was' : 'were'} in the same folder.` : '',
+      left ? `${left} still missing.` : '',
+    ];
+    this.#tell(parts.filter(Boolean).join(' '), short ? 'error' : 'info');
+  }
+
+  #found(m: Media, info: MediaInfo) {
+    const next: Media = { ...m, info, url: mediaUrl(info.path), missing: undefined };
+    this.closeups.forget(m.id);
+    this.media = this.media.map((x) => (x.id === m.id ? next : x));
+    this.#loadPictures(next);
   }
 
   // Tracks
@@ -1041,4 +1175,18 @@ function sameSnapshot(a: Snapshot, b: Snapshot) {
     x.length === y.length && x.every((t, i) => t.off === y[i].off && t.locked === y[i].locked);
   if (!sameList(a.tracks.video, b.tracks.video) || !sameList(a.tracks.audio, b.tracks.audio)) return false;
   return a.clips.every((c, i) => sameClip(c, b.clips[i]));
+}
+
+/** `fn` on each of `items`, `width` at a time, the answers in order. */
+async function inTurns<T, R>(items: readonly T[], width: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(width, items.length) }, worker));
+  return out;
 }

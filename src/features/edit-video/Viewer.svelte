@@ -64,7 +64,8 @@
       const el = this.els[i];
       if (!el || this.loaded[i] === source) return;
       const m = s.mediaOf(source);
-      if (!m) return;
+      // A missing file plays as black and silence.
+      if (!m || m.missing) return;
       this.loaded[i] = source;
       el.src = m.url;
     }
@@ -178,11 +179,13 @@
     }
   }
 
-  const carried = $derived(tl.carries(s.clips, s.shownTracks, s.heardTracks));
+  /** The clips that play: a missing file's are black and silent. */
+  const playable = $derived(s.missing.length ? s.clips.filter((c) => !s.mediaOf(c.source)?.missing) : s.clips);
+  const carried = $derived(tl.carries(playable, s.shownTracks, s.heardTracks));
   const pictureRuns = $derived(
-    new Map(s.videoTracks.map((t) => [t, s.isOff(t) ? [] : tl.runs(s.clips, t, (c) => s.mediaOf(c.source)?.info.kind === 'video')])),
+    new Map(s.videoTracks.map((t) => [t, s.isOff(t) ? [] : tl.runs(playable, t, (c) => s.mediaOf(c.source)?.info.kind === 'video')])),
   );
-  const soundRuns = $derived(new Map(s.audioTracks.map((t) => [t, s.isOff(t) ? [] : tl.looseSound(s.clips, t, carried)])));
+  const soundRuns = $derived(new Map(s.audioTracks.map((t) => [t, s.isOff(t) ? [] : tl.looseSound(playable, t, carried)])));
 
   // One layer per video track and one lane per sound track, kept as tracks come and go.
   const layerCache = new Map<Track, Layer>();
@@ -252,7 +255,7 @@
       const peek = peeked?.track === layer.track ? peeked : null;
       const clip = peek ?? (s.isOff(layer.track) ? null : tl.clipAt(s.clips, layer.track, f));
       const m = clip ? s.mediaOf(clip.source) : undefined;
-      if (!clip || !m) {
+      if (!clip || !m || m.missing) {
         layer.mode = 'none';
         continue;
       }
@@ -412,7 +415,9 @@
       const lane = layer.lane;
       const clip = s.isOff(layer.track) ? null : tl.clipAt(s.clips, layer.track, frame);
       const m = clip ? s.mediaOf(clip.source) : undefined;
-      if (clip && m?.info.kind === 'image') {
+      if (clip && m?.missing) {
+        layer.mode = 'none';
+      } else if (clip && m?.info.kind === 'image') {
         const still = stillOf(clip, m.url, clip.start + (frame - clip.at));
         if (layer.still !== still) layer.still = still;
         layer.mode = 'still';

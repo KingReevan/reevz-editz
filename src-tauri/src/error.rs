@@ -33,6 +33,10 @@ pub enum AppError {
 
     #[error("Couldn't read FFmpeg's answer: {0}")]
     Json(#[from] serde_json::Error),
+
+    /// The projects' database (see `projects`).
+    #[error("Couldn't read or save your projects ({0}).")]
+    Db(#[from] rusqlite::Error),
 }
 
 impl AppError {
@@ -49,6 +53,7 @@ impl AppError {
             Self::NoCredentials => "noCredentials",
             Self::Io(_) => "io",
             Self::Json(_) => "json",
+            Self::Db(_) => "db",
         }
     }
 }

@@ -9,6 +9,8 @@
   //
   // Dragging uses pointer events rather than HTML drag and drop, which the window's own file
   // dropping takes over.
+  //
+  // A file the project can't find where it was is marked missing, with Find to show where it went.
   import { clockTenths } from '$lib/core/format';
   import type { Filmstrip } from '$lib/core/media';
   import Card from '$lib/ui/Card.svelte';
@@ -18,7 +20,7 @@
   import { PLAIN } from './timeline';
   import type { EditVideoState, Media } from './state.svelte';
 
-  let { s, onimport }: { s: EditVideoState; onimport: () => void } = $props();
+  let { s, onimport, onfind }: { s: EditVideoState; onimport: () => void; onfind: (m: Media) => void } = $props();
 
   /** Pressed on a file: becomes a drag once the pointer travels. */
   let press: { id: number; x: number; y: number } | null = null;
@@ -54,6 +56,7 @@
   }
 
   function detail(m: Media) {
+    if (m.missing) return `Missing · ${m.info.path}`;
     if (m.graphic) return m.graphic.timer ? 'Timer' : 'Graphic';
     const kind = m.info.kind === 'image' ? 'Picture' : m.info.kind === 'audio' ? 'Sound' : 'Video';
     const size = m.info.width && m.info.height ? `${m.info.width}×${m.info.height}` : '';
@@ -97,6 +100,7 @@
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
         <li
           class:dragging={s.dragging === m.id}
+          class:missing={m.missing}
           title="Drag onto a track, or press + to put it at the playhead"
           onpointerdown={(e) => onpointerdown(e, m)}
           {onpointermove}
@@ -104,7 +108,9 @@
           onpointercancel={onpointerup}
         >
           <span class="thumb {m.info.kind}" class:graphic={!!m.graphic} class:used={used.has(m.id)} title={used.has(m.id) ? 'On the timeline' : undefined}>
-            {#if m.info.kind === 'image'}
+            {#if m.missing}
+              <Icon name="alert" size={17} />
+            {:else if m.info.kind === 'image'}
               <img src={m.url} alt="" draggable="false" />
             {:else if m.filmstrip}
               <canvas use:frameOf={m.filmstrip}></canvas>
@@ -114,8 +120,11 @@
           </span>
           <span class="text">
             <span class="name" title={m.info.path || m.info.name}>{m.info.name}</span>
-            <span class="meta num">{detail(m)}</span>
+            <span class="meta num" title={m.missing ? `Last seen at ${m.info.path}` : undefined}>{detail(m)}</span>
           </span>
+          {#if m.missing}
+            <button class="btn btn-sm find" onclick={() => onfind(m)} title="Show where {m.info.name} is now">Find…</button>
+          {/if}
           <button class="btn btn-ghost btn-sm icon" onclick={() => s.addAtPlayhead(m.id)} title="Put it at the playhead, on the lowest track free there (above a video, it's an overlay)" aria-label="Put {m.info.name} at the playhead">
             <Icon name="plus" size={15} />
           </button>
@@ -172,6 +181,19 @@
   li.dragging {
     opacity: 0.5;
     cursor: grabbing;
+  }
+  li.missing .thumb {
+    background: var(--warn-soft);
+    color: var(--warn);
+  }
+  li.missing .meta {
+    color: var(--warn);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .find {
+    flex: none;
   }
   .thumb {
     position: relative;

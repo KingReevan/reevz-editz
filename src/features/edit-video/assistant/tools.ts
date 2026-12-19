@@ -44,6 +44,7 @@ export function fileOf(m: Media): PathedFile {
     path: i.path,
     url: m.url,
     ...(m.graphic ? { graphic: m.graphic } : {}),
+    ...(m.missing ? { missing: true } : {}),
   };
 }
 

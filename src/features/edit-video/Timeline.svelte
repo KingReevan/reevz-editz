@@ -485,6 +485,7 @@
     g.clip();
     g.fillStyle = color(still ? '--clip-still' : '--clip-video');
     g.fillRect(x0, y, w, h);
+    if (m?.missing) stripes(g, color, x0, x1, y, h);
 
     const strip = m?.filmstrip;
     if (m && strip && h > 20) {
@@ -560,7 +561,7 @@
 
     if (h > 20) label(g, font, clip, m, x0, x1, y + 4);
     g.restore();
-    outline(g, color, x0, x1, y, h, selected, still ? '--clip-still-line' : '--clip-video-line');
+    outline(g, color, x0, x1, y, h, selected, m?.missing ? '--warn' : still ? '--clip-still-line' : '--clip-video-line');
   }
 
   function drawSound(
@@ -582,6 +583,7 @@
     g.clip();
     g.fillStyle = color('--clip-audio');
     g.fillRect(x0, y, w, h);
+    if (m?.missing) stripes(g, color, x0, x1, y, h);
 
     const sound = m?.wave;
     if (sound) {
@@ -602,7 +604,7 @@
     // Its file's name: the song, or the video this sound came from.
     if (h > 20) label(g, font, clip, m, x0, x1, y + 3);
     g.restore();
-    outline(g, color, x0, x1, y, h, selected, '--clip-audio-line');
+    outline(g, color, x0, x1, y, h, selected, m?.missing ? '--warn' : '--clip-audio-line');
   }
 
   /**
@@ -615,7 +617,7 @@
     const lx = Math.max(x0, 0) + 6;
     const room = Math.min(x1, width) - lx - 10;
     if (room < 24) return;
-    const name = clip.graphic?.name ?? m?.info.name;
+    const name = clip.graphic?.name ?? (m?.missing ? `Missing: ${m.info.name}` : m?.info.name);
     let text = name ? `${name} · ${length}` : length;
     if (g.measureText(text).width > room) text = shorten(g, name ?? length, room);
     if (!text) return;
@@ -627,6 +629,22 @@
     g.fillStyle = '#f1effa';
     g.textAlign = 'left';
     g.fillText(text, lx, y + 12);
+  }
+
+  /** Warning stripes across a clip whose file is missing (see `Media.missing`). */
+  function stripes(g: CanvasRenderingContext2D, color: (n: string) => string, x0: number, x1: number, y: number, h: number) {
+    const gap = 12;
+    g.strokeStyle = color('--warn');
+    g.globalAlpha = 0.28;
+    g.lineWidth = 4;
+    g.beginPath();
+    const from = Math.floor((Math.max(x0, -h) - h) / gap) * gap;
+    for (let x = from; x < Math.min(x1, width + h); x += gap) {
+      g.moveTo(x, y + h);
+      g.lineTo(x + h, y);
+    }
+    g.stroke();
+    g.globalAlpha = 1;
   }
 
   /** `text` cut short with an ellipsis to fit in `room` pixels; empty when even a little won't fit. */

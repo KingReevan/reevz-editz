@@ -115,6 +115,11 @@ pub struct RunRequest {
     pub system_prompt: String,
     /// The conversation to carry on, from Claude Code's first message.
     pub session_id: Option<String>,
+    /// Carry it on as a new conversation of its own (`--fork-session`), leaving the one it came
+    /// from as it was: a reopened project's chat does this once, so a copy of a project never
+    /// writes into the original's conversation.
+    #[serde(default)]
+    pub fork: bool,
     /// A model alias or name; none for Claude Code's own choice.
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -178,6 +183,9 @@ pub fn args(request: &RunRequest, server: &str, token: &str, system_prompt_file:
             return Err(AppError::user("That conversation can't be carried on. Start a new chat."));
         }
         args.extend(["--resume".into(), session.to_owned()]);
+        if request.fork {
+            args.push("--fork-session".into());
+        }
     }
     Ok(args)
 }
@@ -242,7 +250,7 @@ mod tests {
     use super::*;
 
     fn request() -> RunRequest {
-        RunRequest { prompt: "hi".into(), system_prompt: "sys".into(), session_id: None, model: None, effort: Some("medium".into()) }
+        RunRequest { prompt: "hi".into(), system_prompt: "sys".into(), session_id: None, fork: false, model: None, effort: Some("medium".into()) }
     }
 
     fn after<'a>(a: &'a [String], flag: &str) -> Option<&'a str> {
@@ -269,6 +277,10 @@ mod tests {
         let a = args(&go_on, "u", "t", Path::new("s.md")).unwrap();
         assert_eq!(after(&a, "--resume"), Some("0a76ffb2-c188-4bea-882c-8836d5670108"));
         assert_eq!(after(&a, "--model"), Some("opus"));
+        assert!(!a.contains(&"--fork-session".to_owned()));
+        let forked = args(&RunRequest { fork: true, ..go_on }, "u", "t", Path::new("s.md")).unwrap();
+        assert!(forked.contains(&"--fork-session".to_owned()));
+        assert!(!args(&RunRequest { fork: true, ..request() }, "u", "t", Path::new("s.md")).unwrap().contains(&"--fork-session".to_owned()));
         assert!(args(&RunRequest { session_id: Some("--dangerously-skip-permissions".into()), ..request() }, "u", "t", Path::new("s")).is_err());
         assert!(args(&RunRequest { model: Some("-x".into()), ..request() }, "u", "t", Path::new("s")).is_err());
         assert!(args(&RunRequest { effort: Some("ultra".into()), ..request() }, "u", "t", Path::new("s")).is_err());

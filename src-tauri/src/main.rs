@@ -8,6 +8,7 @@
 //! - `jobs`     long tasks (exports now, YouTube uploads later): progress events and cancel.
 //! - `features` one folder per editor feature. Each one owns its commands.
 //! - `assistant` the AI assistant's sign-in and its requests to the Claude API.
+//! - `projects` the person's projects, kept in a SQLite file as they work.
 //!
 //! To add a feature: create `features/<name>/`, add it to `features/mod.rs`, and list its
 //! commands in `generate_handler!` below.
@@ -17,12 +18,14 @@ mod engine;
 mod error;
 mod features;
 mod jobs;
+mod projects;
 
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(jobs::Jobs::default())
+        .manage(projects::Projects::default())
         .invoke_handler(tauri::generate_handler![
             // Shared engine
             engine::commands::engine_status,
@@ -35,6 +38,16 @@ fn main() {
             engine::commands::find_moments,
             engine::commands::transcribe_speech,
             jobs::cancel_job,
+            // Projects
+            projects::projects_list,
+            projects::project_create,
+            projects::project_open,
+            projects::project_save,
+            projects::project_rename,
+            projects::project_duplicate,
+            projects::project_delete,
+            projects::project_set_thumbnail,
+            projects::project_thumbnail,
             // The AI assistant
             assistant::assistant_sign_in_status,
             assistant::assistant_save_key,
