@@ -20,6 +20,8 @@
   import * as tl from './timeline';
   import type { Clip, Edge, Kind, Track } from './timeline';
   import type { DropSpot, EditVideoState, Media, Snapshot } from './state.svelte';
+  import { Closeups, type Want } from './closeups.svelte';
+  import { closeupSpot, closeupStep, loudnessIn, PER_STRIP, rulerSteps, scrollbarScale } from './zoom';
 
   let { s, onseek }: { s: EditVideoState; onseek: (seconds: number) => void } = $props();
 
@@ -173,11 +175,20 @@
     if (s.scroll > max) s.scroll = max;
   });
 
-  // The scrollbar follows the view, and the view follows the scrollbar.
+  // The scrollbar follows the view, and the view follows the scrollbar. A timeline wider than a
+  // browser can scroll (hours, zoomed in to frames) gets a scrollbar for a scaled-down width.
+  let barWidth = $state(0);
+  const bar = $derived(scrollbarScale(s.maxScroll, barWidth));
   $effect(() => {
-    const x = s.scroll;
+    const x = s.scroll / bar.ratio;
     if (scroller && Math.abs(scroller.scrollLeft - x) > 0.5) scroller.scrollLeft = x;
   });
+
+  function onscrollbar() {
+    if (!scroller) return;
+    // Left alone unless it moved: scaled back, the view could creep by a fraction of a pixel.
+    if (Math.abs(scroller.scrollLeft - s.scroll / bar.ratio) > 0.5) s.setScroll(scroller.scrollLeft * bar.ratio);
+  }
 
   // Keep the playhead in view when it moves (a page at a time while playing), but leave the
   // view alone when it is scrolled by hand.
@@ -200,7 +211,7 @@
     const onwheel = (e: WheelEvent) => {
       e.preventDefault();
       if (e.ctrlKey || e.altKey) {
-        s.zoomBy(Math.exp(-e.deltaY * 0.0018), e.clientX - lanes!.getBoundingClientRect().left);
+        s.zoomBy(Math.exp(-e.deltaY * 0.0025), e.clientX - lanes!.getBoundingClientRect().left);
       } else if (e.shiftKey && tracksEl) {
         tracksEl.scrollTop += e.deltaY || e.deltaX;
       } else {
@@ -276,19 +287,18 @@
     if (!c || !width) return;
     const { g, color, font } = setup(c, RULER);
     if (!s.clips.length) return;
-    const pps = s.zoom;
     // Labelled ticks far enough apart to read, from single frames up to hours.
-    const steps = [1, 2, 5, 10].map((n) => n / fps).concat([0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600]);
-    const major = steps.find((st) => st * pps >= 84) ?? 7200;
-    const minor = major * pps >= 50 ? major / 5 : major / 2;
+    const { major, minor } = rulerSteps(s.zoom, fps);
     const withFrames = major < 1;
     const t0 = Math.max(0, s.timeAt(0));
     const t1 = Math.min(s.duration, s.timeAt(width));
 
     g.fillStyle = color('--line-strong');
-    for (let k = Math.floor(t0 / minor); k * minor <= t1 + 1e-9; k++) {
-      const x = Math.round(s.xOf(k * minor));
-      g.fillRect(x, RULER - 5, 1, 5);
+    if (minor) {
+      for (let k = Math.floor(t0 / minor); k * minor <= t1 + 1e-9; k++) {
+        const x = Math.round(s.xOf(k * minor));
+        g.fillRect(x, RULER - 5, 1, 5);
+      }
     }
     g.font = `500 11px ${font}`;
     g.textAlign = 'left';
@@ -324,13 +334,18 @@
     }
   }
 
+  /** Close-ups the clips in view need, collected as they are drawn. */
+  let wants = new Map<string, Want>();
+
   function draw() {
     theme;
-    // A graphic's small picture arrived.
+    // A graphic's small picture arrived, or close-ups of a video.
     s.graphicStillCount;
+    s.closeups.arrived;
     const c = canvas;
     if (!c || !width) return;
     const { g, color, font } = setup(c, height);
+    wants = new Map();
 
     // Track lanes
     for (const row of rows) {
@@ -379,6 +394,7 @@
       else drawSound(g, color, font, clip, m, row, x0, x1, selected.has(clip.id));
       g.globalAlpha = 1;
     }
+    s.closeups.want([...wants.values()]);
 
     // Locked tracks: stripes over their lanes, moving with the timeline.
     for (const row of rows) {
@@ -471,16 +487,44 @@
     g.fillRect(x0, y, w, h);
 
     const strip = m?.filmstrip;
-    if (strip && h > 20) {
-      // Pictures side by side from the clip's start, each showing the moment at its left edge.
+    if (m && strip && h > 20) {
       const tileW = (h * strip.cellWidth) / strip.cellHeight;
-      const first = Math.max(0, Math.floor(-x0 / tileW));
-      for (let k = first, x = x0 + k * tileW; x < Math.min(x1, width); k++, x += tileW) {
-        const t = clip.start / fps + (x - x0) / s.zoom;
-        const cell = clamp(Math.round(t / strip.interval), 0, strip.count - 1);
+      const frameW = s.zoom / fps;
+      // Zoomed in close, the exact frames (close-ups), once read; until then the filmstrip's nearest.
+      const step = closeupStep(tileW / frameW, strip.interval * fps, m.info.width, m.info.height);
+      /** Draws source frame `f`'s picture at `x`, `w` wide: all of it, or its left part when `w` is less than a picture. */
+      const picture = (f: number, x: number, w: number) => {
+        const part = Math.min(1, w / tileW);
+        if (step) {
+          const spot = closeupSpot(f, step);
+          const key = Closeups.key(m.id, fps, step, spot.strip);
+          const image = s.closeups.get(key);
+          if (image) {
+            const cw = image.width / PER_STRIP;
+            g.drawImage(image, spot.cell * cw, 0, cw * part, image.height, x, y, w, h);
+            return;
+          }
+          if (!wants.has(key)) wants.set(key, { key, path: m.info.path, start: spot.first / fps, step: step / fps });
+        }
+        const cell = clamp(Math.round(f / fps / strip.interval), 0, strip.count - 1);
         const sx = (cell % strip.columns) * strip.cellWidth;
         const sy = Math.floor(cell / strip.columns) * strip.cellHeight;
-        g.drawImage(strip.image, sx, sy, strip.cellWidth, strip.cellHeight, x, y, tileW, h);
+        g.drawImage(strip.image, sx, sy, strip.cellWidth * part, strip.cellHeight, x, y, w, h);
+      };
+      const right = Math.min(x1, width);
+      if (frameW >= tileW) {
+        // A frame wider than its picture: each frame's picture fills its own stretch, with a line where the next frame starts.
+        for (let f = clip.start + Math.max(0, Math.floor(-x0 / frameW)), fx = x0 + (f - clip.start) * frameW; fx < right; f++, fx += frameW) {
+          for (let x = fx; x < Math.min(fx + frameW, right); x += tileW) picture(f, x, Math.min(tileW, fx + frameW - x));
+          g.fillStyle = 'rgb(10 9 16 / 0.85)';
+          g.fillRect(Math.round(fx) - 1, y, 2, h);
+        }
+      } else {
+        // Pictures side by side from the clip's start, each showing the frame at its left edge.
+        const first = Math.max(0, Math.floor(-x0 / tileW));
+        for (let k = first, x = x0 + k * tileW; x < right; k++, x += tileW) {
+          picture(clip.start + Math.floor(((x - x0) / s.zoom) * fps + 1e-6), x, tileW);
+        }
       }
     }
     const image = clip.graphic ? s.graphicStill(clip.graphic) : m?.still;
@@ -539,11 +583,8 @@
     g.fillStyle = color('--clip-audio');
     g.fillRect(x0, y, w, h);
 
-    const wave = m?.wave;
-    if (wave && wave.peaks.length) {
-      const peaks = wave.peaks;
-      const n = peaks.length;
-      const perSecond = n / wave.duration;
+    const sound = m?.wave;
+    if (sound) {
       const mid = y + h / 2;
       // Turned down, it looks it.
       const amp = (h / 2 - 3) * Math.min(1, tl.volumeOf(clip));
@@ -553,11 +594,7 @@
       // Bars on whole pixels, so they stay crisp wherever the clip starts.
       for (let x = Math.ceil(Math.max(x0, 0)); x < Math.min(x1, width); x += step) {
         const t = clip.start / fps + (x - x0) / s.zoom;
-        const i0 = Math.floor(t * perSecond);
-        const i1 = Math.max(i0 + 1, Math.ceil((t + step / s.zoom) * perSecond));
-        let peak = 0;
-        for (let i = Math.max(0, i0); i < Math.min(n, i1); i++) peak = Math.max(peak, peaks[i]);
-        const a = Math.max(0.5, peak * amp);
+        const a = Math.max(0.5, loudnessIn(sound, t, t + step / s.zoom) * amp);
         g.rect(x, mid - a, step - 1, a * 2);
       }
       g.fill();
@@ -1097,11 +1134,11 @@
       <Icon name="magnet" size={15} />
     </button>
     <div class="zoom">
-      <button class="btn btn-sm btn-ghost icon" onclick={() => s.zoomBy(1 / 1.6)} title="Zoom out (Ctrl+−)" aria-label="Zoom out">
+      <button class="btn btn-sm btn-ghost icon" onclick={() => s.zoomOut()} title="Zoom out (Ctrl+−)" aria-label="Zoom out">
         <Icon name="zoomOut" size={15} />
       </button>
       <input type="range" aria-label="Zoom" min="0" max={zoomSteps} step="1" value={zoomValue} style:--fill={zoomFill} oninput={onzoominput} />
-      <button class="btn btn-sm btn-ghost icon" onclick={() => s.zoomBy(1.6)} title="Zoom in (Ctrl+=)" aria-label="Zoom in">
+      <button class="btn btn-sm btn-ghost icon" onclick={() => s.zoomIn()} title="Zoom in (Ctrl+=)" aria-label="Zoom in">
         <Icon name="zoomIn" size={15} />
       </button>
       <button class="btn btn-sm btn-ghost icon" class:on={s.fitted} onclick={() => s.zoomToFit()} title="Fit the whole timeline (Shift+Z)" aria-label="Fit the whole timeline">
@@ -1172,7 +1209,9 @@
 
     <div class="overlay" style:width="{width}px">
       {#if s.clips.length && playheadX >= -1 && playheadX <= width + 1}
-        <div class="playhead" style:transform="translateX({Math.round(playheadX)}px)"><i></i></div>
+        <div class="playhead" style:transform="translateX({Math.round(playheadX)}px)">
+          {#if s.zoom / fps >= 6}<b style:width="{s.zoom / fps}px" style:height="{RULER}px"></b>{/if}<i></i>
+        </div>
       {/if}
       {#if bladeFrame !== null}
         <div class="guide blade" style:transform="translateX({Math.round(s.xOf(bladeFrame / fps))}px)" style:top="{RULER}px"></div>
@@ -1186,8 +1225,8 @@
     </div>
   </div>
 
-  <div class="scroller" bind:this={scroller} onscroll={() => scroller && s.setScroll(scroller.scrollLeft)} aria-hidden="true">
-    <div style:width="{s.contentWidth}px"></div>
+  <div class="scroller" bind:this={scroller} bind:clientWidth={barWidth} onscroll={onscrollbar} aria-hidden="true">
+    <div style:width="{bar.width}px"></div>
   </div>
 </section>
 
@@ -1423,6 +1462,14 @@
     left: -1px;
     width: 2px;
     background: var(--head);
+  }
+  /* The frame the playhead is on, over the ruler. */
+  .playhead b {
+    position: absolute;
+    top: 0;
+    left: 1px;
+    background: var(--head);
+    opacity: 0.22;
   }
   .playhead i {
     position: absolute;

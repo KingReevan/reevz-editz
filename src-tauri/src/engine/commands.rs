@@ -51,6 +51,20 @@ pub async fn audio_waveform(path: String, bins: Option<usize>) -> AppResult<wave
     waveform::compute(Path::new(&path), bins.unwrap_or(1600)).await
 }
 
+/// How loud every 2 ms of a file's sound is, for a timeline that zooms in close (see `waveform::fine`).
+#[tauri::command]
+pub async fn audio_loudness(path: String) -> AppResult<Response> {
+    Ok(Response::new(waveform::fine(Path::new(&path)).await?))
+}
+
+/// Exact frames of a video, `step` seconds apart from `start`, side by side in one JPEG: what a
+/// timeline zoomed in close shows (see `thumbnails::closeups`).
+#[tauri::command]
+pub async fn video_closeups(path: String, start: f64, step: f64, count: u32, height: u32) -> AppResult<Response> {
+    let jpeg = thumbnails::closeups(Path::new(&path), thumbnails::Closeups { start, step, count, height }).await?;
+    Ok(Response::new(jpeg))
+}
+
 /// Pictures along a video for its timeline, as one JPEG (see `thumbnails.rs` for the layout).
 #[tauri::command]
 pub async fn video_thumbnails(

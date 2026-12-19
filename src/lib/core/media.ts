@@ -39,6 +39,22 @@ export const probeMedia = (path: string) => invoke<MediaInfo>('probe_media', { p
 export const audioWaveform = (path: string, bins = 1600) =>
   invoke<Waveform>('audio_waveform', { path, bins });
 
+/** How loud a file's sound is every few milliseconds, finely enough for a timeline zoomed in to single frames. */
+export interface Loudness {
+  /** Seconds, counted from the decoded sound. */
+  duration: number;
+  /** Values per second. */
+  perSecond: number;
+  /** Loudness of each slice of the sound, 0–255, scaled as `Waveform.peaks` are. */
+  values: Uint8Array;
+}
+
+export async function audioLoudness(path: string): Promise<Loudness> {
+  const bytes = await invoke<ArrayBuffer>('audio_loudness', { path });
+  const head = new DataView(bytes, 0, 16);
+  return { duration: head.getFloat64(0, true), perSecond: head.getFloat64(8, true), values: new Uint8Array(bytes, 16) };
+}
+
 export const engineStatus = () => invoke<EngineStatus>('engine_status');
 
 /** Pictures along a video, for drawing its clips on a timeline. */
@@ -69,6 +85,15 @@ export async function videoFilmstrip(path: string, duration: number, height = 90
     cellWidth: image.width / columns,
     cellHeight: image.height / Math.ceil(count / columns),
   };
+}
+
+/**
+ * Exact frames of a video, side by side in one picture: the frames showing at `start`,
+ * `start + step`, … (`count` of them, in seconds), each `height` pixels tall.
+ */
+export async function videoCloseups(path: string, start: number, step: number, count: number, height: number): Promise<ImageBitmap> {
+  const bytes = await invoke<ArrayBuffer>('video_closeups', { path, start, step, count, height });
+  return createImageBitmap(new Blob([bytes], { type: 'image/jpeg' }));
 }
 
 /** A URL the webview can load a local file from. Call `probeMedia` on the file first. */

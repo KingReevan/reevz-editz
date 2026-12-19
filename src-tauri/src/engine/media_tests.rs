@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use super::{ffmpeg, frames, moments, transcribe};
+use super::{ffmpeg, frames, moments, thumbnails, transcribe, waveform};
 use crate::jobs::CancelToken;
 
 fn scratch(name: &str) -> PathBuf {
@@ -77,6 +77,48 @@ async fn a_frame_is_the_exact_moment() {
     assert_eq!(&black[..2], &[0xFF, 0xD8], "a JPEG");
     assert!(black.len() < moving.len() / 2, "black {} bytes, moving {} bytes", black.len(), moving.len());
     assert!(frames::frame(&path, 60.0, 160).await.is_err(), "past the end");
+}
+
+/// Width and height of a JPEG, from its frame header.
+fn jpeg_size(jpeg: &[u8]) -> (u32, u32) {
+    let at = jpeg.windows(2).position(|w| w[0] == 0xFF && (w[1] == 0xC0 || w[1] == 0xC2)).expect("a frame header");
+    let h = &jpeg[at + 5..at + 9];
+    (u16::from_be_bytes([h[2], h[3]]) as u32, u16::from_be_bytes([h[0], h[1]]) as u32)
+}
+
+#[tokio::test]
+#[ignore = "needs FFmpeg"]
+async fn closeups_are_the_frames_showing_at_each_moment() {
+    let path = shots().await;
+    let one = |start: f64| thumbnails::closeups(&path, thumbnails::Closeups { start, step: 1.0 / 30.0, count: 1, height: 72 });
+    // Black starts at exactly 4 s (frame 120): the moment on it is black, just before is not.
+    let (before, on, after) = (one(119.0 / 30.0 + 0.02).await.unwrap(), one(4.0).await.unwrap(), one(4.02).await.unwrap());
+    assert!(on.len() < before.len() / 2, "on {} bytes, before {} bytes", on.len(), before.len());
+    assert!(after.len() < before.len() / 2, "after {} bytes, before {} bytes", after.len(), before.len());
+    // Sixteen side by side, in the video's shape; past the end, the last frame again.
+    let strip = thumbnails::closeups(&path, thumbnails::Closeups { start: 9.8, step: 2.0 / 30.0, count: 16, height: 72 })
+        .await
+        .unwrap();
+    assert_eq!(jpeg_size(&strip), (16 * 128, 72));
+}
+
+#[tokio::test]
+#[ignore = "needs FFmpeg"]
+async fn fine_loudness_follows_the_sound_every_2_ms() {
+    let path = shots().await;
+    let bytes = waveform::fine(&path).await.unwrap();
+    let duration = f64::from_le_bytes(bytes[0..8].try_into().unwrap());
+    let per_second = f64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    let values = &bytes[16..];
+    assert!(near(duration, 10.0, 0.05), "{duration}");
+    assert_eq!(per_second, 500.0);
+    assert!(near(values.len() as f64, 5000.0, 30.0), "{}", values.len());
+    let at = |from: f64, to: f64| &values[(from * per_second) as usize..(to * per_second) as usize];
+    // Silence, a tone, and a tone eight times as loud (square-rooted, about a third as tall).
+    assert!(at(3.5, 5.5).iter().all(|&v| v < 10), "silence");
+    let quiet = at(1.0, 2.0).iter().map(|&v| v as f64).sum::<f64>() / 500.0;
+    let loud = at(7.0, 9.0).iter().map(|&v| v as f64).sum::<f64>() / 1000.0;
+    assert!(loud > 200.0 && quiet > 40.0 && quiet < loud / 2.0, "quiet {quiet}, loud {loud}");
 }
 
 #[tokio::test]

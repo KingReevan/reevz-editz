@@ -110,8 +110,8 @@
         if (key === 'z') return e.shiftKey ? () => s.redo() : () => s.undo();
         if (key === 'y') return () => s.redo();
         if (key === 'b' || key === '\\' || key === 'k') return () => s.splitAtPlayhead();
-        if (key === '=' || key === '+') return () => s.zoomBy(1.6);
-        if (key === '-') return () => s.zoomBy(1 / 1.6);
+        if (key === '=' || key === '+') return () => s.zoomIn();
+        if (key === '-') return () => s.zoomOut();
         if (key === 'a') return () => s.selectAll();
         if (key === 'f') return () => v.toggleFullscreen();
         // Ctrl+Shift+, and Ctrl+Shift+. (as in Resolve): swap the selected clips with their neighbour.
@@ -174,9 +174,9 @@
           return e.shiftKey ? () => s.zoomToFit() : null;
         case '=':
         case '+':
-          return () => s.zoomBy(1.6);
+          return () => s.zoomIn();
         case '-':
-          return () => s.zoomBy(1 / 1.6);
+          return () => s.zoomOut();
         case 'Escape':
           return document.fullscreenElement ? () => v.toggleFullscreen() : () => s.clearSelection();
         default:

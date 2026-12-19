@@ -21,21 +21,15 @@
 import { errorMessage } from '$lib/core/errors';
 import { baseName } from '$lib/core/files';
 import { clamp } from '$lib/core/format';
-import {
-  audioWaveform,
-  mediaUrl,
-  probeMedia,
-  videoFilmstrip,
-  type Filmstrip,
-  type MediaInfo,
-  type Waveform,
-} from '$lib/core/media';
+import { audioLoudness, mediaUrl, probeMedia, videoFilmstrip, type Filmstrip, type MediaInfo } from '$lib/core/media';
 import type { ExportRequest, Piece } from './api';
 import { textAt, type Graphic } from './graphic';
 import { drawGraphic, graphicUrl } from './graphicDraw';
 import { drawGraphics } from './graphicExport';
+import { Closeups } from './closeups.svelte';
 import * as tl from './timeline';
 import type { Clip, Gap, Ids, Kind, Look, Track } from './timeline';
+import { soundOf, type Sound } from './zoom';
 
 /** Frame rate and size of an edit that has no video to take them from (as in Rust's plan.rs). */
 const DEFAULT_FORMAT: Format = { width: 1920, height: 1080, fps: 30 };
@@ -44,8 +38,10 @@ const STILL_SECONDS = 5;
 /** Space before the timeline's start and after its end, in pixels. */
 export const PAD_START = 14;
 export const PAD_END = 48;
-/** Most zoomed in: pixels per frame. */
-const MAX_FRAME_WIDTH = 32;
+/** Most zoomed in: pixels per frame (a handful of frames across the timeline). */
+const MAX_FRAME_WIDTH = 160;
+/** How much zooming in or out once changes the scale. */
+const ZOOM_STEP = 2;
 const HISTORY_LIMIT = 300;
 
 /** Selection: click clips, drag them, trim their edges. Trim: edges ripple. Blade: click to cut. */
@@ -63,7 +59,8 @@ export interface Media {
   readonly url: string;
   /** Pictures along a video, for its clips on the timeline. */
   readonly filmstrip: Filmstrip | null;
-  readonly wave: Waveform | null;
+  /** How loud its sound is, at every level of detail. */
+  readonly wave: Sound | null;
   /** A still picture, small, for its clips on the timeline. */
   readonly still: ImageBitmap | null;
   /** A graphic the edit draws (its `info` is made up: a picture of its shape, with no file). */
@@ -176,6 +173,8 @@ export class EditVideoState {
   /** Small pictures of graphics, for the timeline; counts up as each arrives, to draw it. */
   #graphicStills = new WeakMap<Graphic, ImageBitmap | null>();
   graphicStillCount = $state(0);
+  /** Exact frames for video clips when the timeline is zoomed in close. */
+  readonly closeups = new Closeups();
 
   // Facts
 
@@ -393,6 +392,7 @@ export class EditVideoState {
     const m = this.mediaOf(id);
     m?.filmstrip?.image.close();
     m?.still?.close();
+    this.closeups.forget(id);
     this.media = this.media.filter((x) => x.id !== id);
   }
 
@@ -546,9 +546,8 @@ export class EditVideoState {
         .catch(() => {});
     }
     if (m.info.hasAudio) {
-      const bins = clamp(Math.ceil(m.info.duration * 30), 1600, 20000);
-      audioWaveform(m.info.path, bins)
-        .then((wave) => update({ wave }))
+      audioLoudness(m.info.path)
+        .then((loudness) => update({ wave: soundOf(loudness) }))
         .catch(() => {});
     }
   }
@@ -928,6 +927,14 @@ export class EditVideoState {
 
   zoomBy(factor: number, anchorX?: number) {
     this.zoomTo(this.zoom * factor, anchorX);
+  }
+
+  zoomIn() {
+    this.zoomBy(ZOOM_STEP);
+  }
+
+  zoomOut() {
+    this.zoomBy(1 / ZOOM_STEP);
   }
 
   zoomToFit() {
